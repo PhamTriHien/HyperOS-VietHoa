@@ -23,6 +23,41 @@ const LEGACY_V102_PREV2_THEME_ID: &str = "76693d15-f45c-4045-b42b-0097b66fb5c7";
 const LEGACY_V102_PREV3_THEME_ID: &str = "64851db2-0078-4722-a927-699b1fff29a5";
 const LEGACY_V102_PREV4_THEME_ID: &str = "9a57e7b0-57dd-45ef-aa15-e93d4c8f7386";
 const LEGACY_V102_THEME_ID: &str = "d36e80f6-2c92-479d-b946-985197c3e68c";
+const LEGACY_V103_THEME_ID: &str = "1fdb56cb-594d-4d0d-8beb-e0753676272c";
+const LEGACY_V103_MTZ_SHA1: &str = "52164775db6c62e32d7a38087fe6507636ee3c36";
+
+const LEGACY_INSTALL_CLEANUP_IDS: &[&str] = &[
+    LEGACY_V100_THEME_ID,
+    LEGACY_V101_DRAFT_THEME_ID,
+    LEGACY_V101_THEME_ID,
+    LEGACY_V102_DRAFT_THEME_ID,
+    LEGACY_V102_PREV_THEME_ID,
+    LEGACY_V102_PREV2_THEME_ID,
+    LEGACY_V102_PREV3_THEME_ID,
+    LEGACY_V102_PREV4_THEME_ID,
+    LEGACY_V102_THEME_ID,
+];
+
+const LEGACY_ACCESSIBILITY_CLEANUP_SH: &str = "\
+cur=$(settings get secure enabled_accessibility_services 2>/dev/null || true)\n\
+case \":$cur:\" in\n\
+  *:'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService':*)\n\
+    OLD_IFS=\"$IFS\"; IFS=':'; cleaned=''\n\
+    for item in $cur; do\n\
+      if [ -n \"$item\" ] && [ \"$item\" != 'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService' ]; then\n\
+        if [ -z \"$cleaned\" ]; then cleaned=\"$item\"; else cleaned=\"$cleaned:$item\"; fi\n\
+      fi\n\
+    done\n\
+    IFS=\"$OLD_IFS\"\n\
+    if [ -z \"$cleaned\" ]; then\n\
+      settings delete secure enabled_accessibility_services 2>/dev/null || true\n\
+      settings put secure accessibility_enabled 0 2>/dev/null || true\n\
+    else\n\
+      settings put secure enabled_accessibility_services \"$cleaned\" 2>/dev/null || true\n\
+    fi\n\
+    ;;\n\
+esac\n\
+appops set dev.hypervh.mi ACCESS_RESTRICTED_SETTINGS default 2>/dev/null || true\n";
 
 pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) -> (u32, String) {
     let platform = if (12..=18).contains(&platform_override) {
@@ -41,6 +76,7 @@ pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) ->
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MtzSummary {
+    pub theme_id: String,
     pub title: String,
     pub version: String,
     pub ui_version: String,
@@ -297,7 +333,10 @@ pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
         }
     }
 
+    let theme_id = deterministic_uuid(&format!("theme:{sha1}"));
+
     Ok(MtzSummary {
+        theme_id,
         title,
         version,
         ui_version,
@@ -655,18 +694,35 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn is_safe_theme_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && id.bytes().any(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_sha1(hash: &str) -> bool {
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn push_unique_lower(list: &mut Vec<String>, candidate: &str) {
+    let lower = candidate.to_ascii_lowercase();
+    if !list.iter().any(|existing| existing == &lower) {
+        list.push(lower);
+    }
+}
+
 pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> String {
     let src_data = sh_quote(staging_data_dir);
     let src_mtz = sh_quote(staging_mtz_path);
-    let old_id = LEGACY_V100_THEME_ID;
-    let old_draft_id = LEGACY_V101_DRAFT_THEME_ID;
-    let old_v101_id = LEGACY_V101_THEME_ID;
-    let old_v102_draft_id = LEGACY_V102_DRAFT_THEME_ID;
-    let old_v102_prev_id = LEGACY_V102_PREV_THEME_ID;
-    let old_v102_prev2_id = LEGACY_V102_PREV2_THEME_ID;
-    let old_v102_prev3_id = LEGACY_V102_PREV3_THEME_ID;
-    let old_v102_prev4_id = LEGACY_V102_PREV4_THEME_ID;
-    let old_v102_id = LEGACY_V102_THEME_ID;
+    let mut rm_targets = String::new();
+    for id in LEGACY_INSTALL_CLEANUP_IDS {
+        use std::fmt::Write as _;
+        let _ = write!(
+            rm_targets,
+            " \"$DEST/meta/theme/{id}.mrm\" \"$DEST/content/theme/{id}.mrc\" \"$DEST/preview/theme/{id}\""
+        );
+    }
     format!(
         "set -e\n\
          BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
@@ -676,46 +732,100 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          SRC_DATA={src_data}\n\
          SRC_MTZ={src_mtz}\n\
          mkdir -p \"$DEST/meta\" \"$DEST/content\" \"$DEST/preview\" \"$DEST/rights\" \"$SNAP_DIR\"\n\
-         rm -rf \"$DEST/meta/theme/{old_id}.mrm\" \"$DEST/content/theme/{old_id}.mrc\" \"$DEST/preview/theme/{old_id}\" \
-                \"$DEST/meta/theme/{old_draft_id}.mrm\" \"$DEST/content/theme/{old_draft_id}.mrc\" \"$DEST/preview/theme/{old_draft_id}\" \
-                \"$DEST/meta/theme/{old_v101_id}.mrm\" \"$DEST/content/theme/{old_v101_id}.mrc\" \"$DEST/preview/theme/{old_v101_id}\" \
-                \"$DEST/meta/theme/{old_v102_draft_id}.mrm\" \"$DEST/content/theme/{old_v102_draft_id}.mrc\" \"$DEST/preview/theme/{old_v102_draft_id}\" \
-                \"$DEST/meta/theme/{old_v102_prev_id}.mrm\" \"$DEST/content/theme/{old_v102_prev_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev_id}\" \
-                \"$DEST/meta/theme/{old_v102_prev2_id}.mrm\" \"$DEST/content/theme/{old_v102_prev2_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev2_id}\" \
-                \"$DEST/meta/theme/{old_v102_prev3_id}.mrm\" \"$DEST/content/theme/{old_v102_prev3_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev3_id}\" \
-                \"$DEST/meta/theme/{old_v102_prev4_id}.mrm\" \"$DEST/content/theme/{old_v102_prev4_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev4_id}\" \
-                \"$DEST/meta/theme/{old_v102_id}.mrm\" \"$DEST/content/theme/{old_v102_id}.mrc\" \"$DEST/preview/theme/{old_v102_id}\" 2>/dev/null || true\n\
+         rm -rf{rm_targets} 2>/dev/null || true\n\
          chmod -R a+rX \"$SRC_DATA\" 2>/dev/null || true\n\
          cp -rf \"$SRC_DATA\"/. \"$DEST\"/\n\
          cp -f \"$SRC_MTZ\" \"$SNAP\"\n\
          chmod 0664 \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
          am kill-all 2>/dev/null || true\n\
-         cur=$(settings get secure enabled_accessibility_services 2>/dev/null || true)\n\
-         case \":$cur:\" in\n\
-           *:'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService':*)\n\
-             OLD_IFS=\"$IFS\"; IFS=':'; cleaned=''\n\
-             for item in $cur; do\n\
-               if [ -n \"$item\" ] && [ \"$item\" != 'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService' ]; then\n\
-                 if [ -z \"$cleaned\" ]; then cleaned=\"$item\"; else cleaned=\"$cleaned:$item\"; fi\n\
-               fi\n\
-             done\n\
-             IFS=\"$OLD_IFS\"\n\
-             if [ -z \"$cleaned\" ]; then\n\
-               settings delete secure enabled_accessibility_services 2>/dev/null || true\n\
-               settings put secure accessibility_enabled 0 2>/dev/null || true\n\
-             else\n\
-               settings put secure enabled_accessibility_services \"$cleaned\" 2>/dev/null || true\n\
-             fi\n\
-             ;;\n\
-         esac\n\
-         appops set dev.hypervh.mi ACCESS_RESTRICTED_SETTINGS default 2>/dev/null || true\n\
+         {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
          else\n\
            echo 'INSTALL_VERIFY_FAILED'\n\
            exit 1\n\
          fi\n"
+    )
+}
+
+pub fn build_reset_script(current_theme_id: &str, last_theme_id: &str, mtz_sha1: &str) -> String {
+    let mut theme_ids: Vec<String> = Vec::new();
+    for id in LEGACY_INSTALL_CLEANUP_IDS {
+        if is_safe_theme_id(id) {
+            push_unique_lower(&mut theme_ids, id);
+        }
+    }
+    if is_safe_theme_id(LEGACY_V103_THEME_ID) {
+        push_unique_lower(&mut theme_ids, LEGACY_V103_THEME_ID);
+    }
+    for candidate in [current_theme_id.trim(), last_theme_id.trim()] {
+        if is_safe_theme_id(candidate) {
+            push_unique_lower(&mut theme_ids, candidate);
+        }
+    }
+
+    let mut sha1_list: Vec<String> = Vec::new();
+    if is_safe_sha1(LEGACY_V103_MTZ_SHA1) {
+        push_unique_lower(&mut sha1_list, LEGACY_V103_MTZ_SHA1);
+    }
+    let trimmed_sha1 = mtz_sha1.trim();
+    if is_safe_sha1(trimmed_sha1) {
+        push_unique_lower(&mut sha1_list, trimmed_sha1);
+    }
+
+    let mut rm_themes = String::new();
+    for id in &theme_ids {
+        use std::fmt::Write as _;
+        let _ = write!(
+            rm_themes,
+            " \"$DEST/meta/theme/{id}.mrm\" \"$DEST/content/theme/{id}.mrc\" \"$DEST/preview/theme/{id}\""
+        );
+    }
+
+    let mut rm_rights = String::new();
+    for hash in &sha1_list {
+        use std::fmt::Write as _;
+        let _ = write!(rm_rights, " \"$DEST/rights/theme/{hash}.mra\"");
+    }
+
+    let grep_pattern = theme_ids.join("|");
+    let sub_cleanup_block = if grep_pattern.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if [ -d \"$DEST/meta\" ]; then\n\
+             (find \"$DEST/meta\" -mindepth 2 -maxdepth 2 -type f -name '*.mrm' -exec grep -El '{grep_pattern}' {{}} + 2>/dev/null || true) | while IFS= read -r sub_mrm; do\n\
+               case \"$sub_mrm\" in\n\
+                 ''|*/meta/theme/*) continue ;;\n\
+               esac\n\
+               rel=\"${{sub_mrm#*/meta/}}\"\n\
+               sub_mrc=\"$DEST/content/${{rel%.mrm}}.mrc\"\n\
+               rm -f \"$sub_mrm\" \"$sub_mrc\" 2>/dev/null || true\n\
+             done\n\
+             fi\n"
+        )
+    };
+
+    let rights_cleanup_line = if rm_rights.is_empty() {
+        String::new()
+    } else {
+        format!("rm -f{rm_rights} 2>/dev/null || true\n")
+    };
+
+    format!(
+        "set -e\n\
+         BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
+         DEST=\"$BASE/MIUI/theme/.data\"\n\
+         SNAP=\"$BASE/snapshot/snapshot.mtz\"\n\
+         rm -rf{rm_themes} 2>/dev/null || true\n\
+         {sub_cleanup_block}\
+         {rights_cleanup_line}\
+         rm -f \"$SNAP\" 2>/dev/null || true\n\
+         am force-stop com.android.thememanager 2>/dev/null || true\n\
+         am kill-all 2>/dev/null || true\n\
+         {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
+         echo 'RESET_OK'\n"
     )
 }
 
@@ -870,6 +980,7 @@ mod tests {
 
         let staging = base.join("staging");
         let prepared = prepare_theme_data(&mtz_path, &staging, 0, "").expect("prepare default");
+        assert_eq!(summary.theme_id, prepared.theme_id);
         assert_eq!(prepared.module_count, 2);
         assert!(prepared.files_written >= 8);
 
@@ -928,6 +1039,37 @@ mod tests {
         assert!(script.contains("INSTALL_OK"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_build_reset_script() {
+        let custom_id = "ABCDEF01-2345-4678-9ABC-DEF012345678";
+        let custom_sha1 = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let script = build_reset_script(
+            custom_id,
+            &custom_id.to_ascii_lowercase(),
+            custom_sha1,
+        );
+        let lower_id = custom_id.to_ascii_lowercase();
+        let lower_sha1 = custom_sha1.to_ascii_lowercase();
+        assert_eq!(script.matches(&format!("/meta/theme/{lower_id}.mrm")).count(), 1);
+        assert!(script.contains(&format!("/meta/theme/{LEGACY_V103_THEME_ID}.mrm")));
+        assert!(script.contains(&format!("/meta/theme/{LEGACY_V100_THEME_ID}.mrm")));
+        assert!(script.contains(&format!("/rights/theme/{LEGACY_V103_MTZ_SHA1}.mra")));
+        assert!(script.contains(&format!("/rights/theme/{lower_sha1}.mra")));
+        assert!(!script.contains("MILanProVF.mra"));
+        assert!(script.contains("find \"$DEST/meta\" -mindepth 2 -maxdepth 2 -type f -name '*.mrm' -exec grep -El"));
+        assert!(script.contains("rm -f \"$SNAP\""));
+        assert!(script.contains("am force-stop com.android.thememanager"));
+        assert!(script.contains("ACCESS_RESTRICTED_SETTINGS default"));
+        assert!(script.contains("RESET_OK"));
+
+        let bad_script = build_reset_script("$(rm -rf /)", "bad;id", "not-a-sha1");
+        assert!(!bad_script.contains("$(rm -rf /)"));
+        assert!(!bad_script.contains("bad;id"));
+        assert!(!bad_script.contains("not-a-sha1"));
+        assert!(bad_script.contains(&format!("/meta/theme/{LEGACY_V103_THEME_ID}.mrm")));
+        assert!(bad_script.contains("RESET_OK"));
     }
 
     #[test]

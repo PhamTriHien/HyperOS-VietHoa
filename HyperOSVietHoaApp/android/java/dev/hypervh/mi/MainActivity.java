@@ -2,6 +2,7 @@ package dev.hypervh.mi;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.SharedPreferences;
@@ -26,6 +27,8 @@ import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
@@ -33,6 +36,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,6 +47,8 @@ public final class MainActivity extends Activity {
     private static final String ASSET_MTZ_NAME = "HyperOS_Stock_Full_VH.mtz";
     private static final String APP_PREFS = "hypervh_app_prefs";
     private static final String KEY_ASSET_VERSION_CODE = "mtz_asset_version_code";
+    private static final String KEY_LAST_THEME_ID = "last_installed_theme_id";
+    private static final String KEY_ORIGINAL_LOCALE = "original_device_locale";
     private static final int REQ_STORAGE_LEGACY = 2001;
     private static final int REQ_POST_NOTIFICATIONS = 2002;
 
@@ -52,6 +59,8 @@ public final class MainActivity extends Activity {
     private File bundledMtzFile;
     private File stagingDir;
     private String expectedSha256 = "";
+    private String bundledThemeId = "";
+    private String bundledMtzSha1 = "";
     private boolean themeReady = false;
     private boolean busy = false;
     private boolean updating = false;
@@ -76,6 +85,7 @@ public final class MainActivity extends Activity {
     private Button saveMtzBtn;
     private Button openThemeBtn;
     private Button localeBtn;
+    private Button resetBtn;
     private Button checkUpdateBtn;
 
     private int colorBg;
@@ -103,6 +113,8 @@ public final class MainActivity extends Activity {
         File baseDir = extBase != null ? extBase : getFilesDir();
         bundledMtzFile = new File(baseDir, ASSET_MTZ_NAME);
         stagingDir = new File(baseDir, "staging");
+        lastInstalledThemeId = getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+            .getString(KEY_LAST_THEME_ID, "");
 
         setContentView(buildContentView());
 
@@ -365,6 +377,16 @@ public final class MainActivity extends Activity {
         lbLp.topMargin = dp(10);
         root.addView(localeBtn, lbLp);
 
+        resetBtn = createOutlineButton("Khôi phục cấu hình gốc");
+        resetBtn.setTextColor(colorErrText);
+        resetBtn.setBackground(roundedBox(colorCard, colorErrText, 1, 12));
+        resetBtn.setOnClickListener(v -> onResetClicked());
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        );
+        rbLp.topMargin = dp(10);
+        root.addView(resetBtn, rbLp);
+
         // Compact 3-step guide
         LinearLayout guideCard = createCard();
         guideCard.addView(sectionLabel("Cách áp dụng nhanh"));
@@ -553,6 +575,8 @@ public final class MainActivity extends Activity {
                 int modules = obj.optInt("module_count", 0);
                 double mb = obj.optLong("size_bytes", 0) / (1024.0 * 1024.0);
                 expectedSha256 = obj.optString("sha256", "");
+                bundledThemeId = obj.optString("theme_id", "");
+                bundledMtzSha1 = obj.optString("sha1", "");
                 themeReady = true;
 
                 String meta = String.format(
@@ -732,6 +756,8 @@ public final class MainActivity extends Activity {
         installBtn.setAlpha(enabled ? 1f : 0.55f);
         saveMtzBtn.setEnabled(themeReady && !busy);
         localeBtn.setEnabled(!busy);
+        resetBtn.setEnabled(!busy);
+        resetBtn.setAlpha(busy ? 0.55f : 1f);
     }
 
     private void setBusy(boolean value) {
@@ -840,10 +866,16 @@ public final class MainActivity extends Activity {
                     );
                 }
 
+                captureOriginalLocaleIfNeeded();
                 ThemeBridge.ExecResult locRes = ThemeBridge.setVietnameseLocale(MainActivity.this);
                 String locNote = locRes.exitCode == 0
                     ? "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN)."
                     : "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
+
+                getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LAST_THEME_ID, themeId)
+                    .apply();
 
                 runOnUiThread(() -> {
                     lastInstalledThemeId = themeId;
@@ -992,6 +1024,7 @@ public final class MainActivity extends Activity {
         setBusy(true);
         executor.execute(() -> {
             try {
+                captureOriginalLocaleIfNeeded();
                 ThemeBridge.ExecResult res = ThemeBridge.setVietnameseLocale(MainActivity.this);
                 boolean ok = res.exitCode == 0;
                 String msg = ok
@@ -1009,5 +1042,233 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private static final class LocaleOption {
+        final String label;
+        final String localeTag;
+
+        LocaleOption(String label, String localeTag) {
+            this.label = label;
+            this.localeTag = localeTag;
+        }
+    }
+
+    private void captureOriginalLocaleIfNeeded() {
+        SharedPreferences prefs = getSharedPreferences(APP_PREFS, MODE_PRIVATE);
+        if (!prefs.getString(KEY_ORIGINAL_LOCALE, "").isEmpty()) {
+            return;
+        }
+        String current = ThemeBridge.detectCurrentLocale(this);
+        if (!current.isEmpty() && !current.toLowerCase(Locale.ROOT).startsWith("vi")) {
+            prefs.edit().putString(KEY_ORIGINAL_LOCALE, current).apply();
+        }
+    }
+
+    private void onResetClicked() {
+        if (busy) {
+            return;
+        }
+        ThemeBridge.Status st = ThemeBridge.getStatus();
+        if (st == ThemeBridge.Status.ADB_NEEDS_USB_AUTH) {
+            requestUsbDebuggingAuth();
+            return;
+        }
+        if (!ThemeBridge.isReadyStatus(st)) {
+            showMessage("Hãy kết nối Gỡ lỗi không dây hoặc Gỡ lỗi USB trước khi khôi phục cấu hình gốc.", true);
+            return;
+        }
+        setBusy(true);
+        executor.execute(() -> {
+            String savedOrig = getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                .getString(KEY_ORIGINAL_LOCALE, "");
+            String factoryLocale = ThemeBridge.detectFactoryLocale(MainActivity.this);
+            runOnUiThread(() -> {
+                setBusy(false);
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                showResetConfirmDialog(savedOrig, factoryLocale);
+            });
+        });
+    }
+
+    private void showResetConfirmDialog(String savedOriginalLocale, String factoryLocale) {
+        List<LocaleOption> options = new ArrayList<>();
+        String savedNorm = ThemeBridge.normalizePrimaryLocale(savedOriginalLocale);
+        String factoryNorm = ThemeBridge.normalizePrimaryLocale(factoryLocale);
+
+        if (!savedNorm.isEmpty()) {
+            options.add(new LocaleOption(
+                "Ngôn ngữ trước khi cài (" + ThemeBridge.formatLocaleLabel(savedNorm) + ")",
+                savedNorm
+            ));
+        }
+        if (savedNorm.isEmpty() && factoryNorm.toLowerCase(Locale.ROOT).startsWith("zh")) {
+            options.add(new LocaleOption("Tiếng Anh (en-US)", "en-US"));
+            options.add(new LocaleOption(
+                "Mặc định của máy (" + ThemeBridge.formatLocaleLabel(factoryNorm) + ")",
+                factoryNorm
+            ));
+        } else if (!factoryNorm.isEmpty() && !containsLocaleOption(options, factoryNorm)) {
+            options.add(new LocaleOption(
+                "Mặc định của máy (" + ThemeBridge.formatLocaleLabel(factoryNorm) + ")",
+                factoryNorm
+            ));
+        }
+        if (!containsLocaleOption(options, "en-US")) {
+            options.add(new LocaleOption("Tiếng Anh (en-US)", "en-US"));
+        }
+        options.add(new LocaleOption("Giữ nguyên ngôn ngữ hiện tại", ""));
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        TextView desc = new TextView(this);
+        desc.setText(
+            "Gỡ toàn bộ tệp giao diện Việt hoá đã nạp, áp dụng lại chủ đề Mặc định của Xiaomi "
+                + "và đặt ngôn ngữ hệ thống:"
+        );
+        desc.setTextColor(colorMuted);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        desc.setLineSpacing(dp(2), 1f);
+        container.addView(desc, matchWrap());
+
+        RadioGroup group = new RadioGroup(this);
+        group.setOrientation(RadioGroup.VERTICAL);
+        LinearLayout.LayoutParams gp = matchWrap();
+        gp.topMargin = dp(10);
+        container.addView(group, gp);
+
+        int[] buttonIds = new int[options.size()];
+        for (int i = 0; i < options.size(); i++) {
+            RadioButton rb = new RadioButton(this);
+            int id = View.generateViewId();
+            buttonIds[i] = id;
+            rb.setId(id);
+            rb.setText(options.get(i).label);
+            rb.setTextColor(colorText);
+            rb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            rb.setPadding(dp(6), dp(8), dp(4), dp(8));
+            group.addView(rb, matchWrap());
+        }
+        if (buttonIds.length > 0) {
+            group.check(buttonIds[0]);
+        }
+
+        new AlertDialog.Builder(this)
+            .setTitle("Khôi phục cấu hình gốc")
+            .setView(container)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Khôi phục", (dialog, which) -> {
+                int checkedId = group.getCheckedRadioButtonId();
+                String selectedLocale = "";
+                for (int i = 0; i < buttonIds.length; i++) {
+                    if (buttonIds[i] == checkedId) {
+                        selectedLocale = options.get(i).localeTag;
+                        break;
+                    }
+                }
+                executeReset(selectedLocale);
+            })
+            .show();
+    }
+
+    private boolean containsLocaleOption(List<LocaleOption> options, String tag) {
+        for (LocaleOption opt : options) {
+            if (opt.localeTag.equalsIgnoreCase(tag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void executeReset(String targetLocale) {
+        setBusy(true);
+        showMessage("Đang gỡ giao diện Việt hoá và khôi phục cấu hình gốc...", false);
+        executor.execute(() -> {
+            try {
+                String script = NativeThemeEngine.nativeBuildResetScript(
+                    bundledThemeId,
+                    lastInstalledThemeId,
+                    bundledMtzSha1
+                );
+                ThemeBridge.ExecResult res = ThemeBridge.execPrivileged(MainActivity.this, script);
+                if (res.exitCode != 0 || !res.stdout.contains("RESET_OK")) {
+                    String detail = (res.stderr + "\n" + res.stdout).trim();
+                    throw new IllegalStateException(
+                        detail.isEmpty() ? "Không gỡ được tệp giao diện Việt hoá." : detail
+                    );
+                }
+
+                boolean localeChangedOk = false;
+                String localeNote;
+                if (targetLocale != null && !targetLocale.isEmpty()) {
+                    ThemeBridge.ExecResult locRes = ThemeBridge.setDeviceLocale(MainActivity.this, targetLocale);
+                    if (locRes.exitCode == 0) {
+                        localeChangedOk = true;
+                        localeNote = "\nĐã đặt lại ngôn ngữ: " + ThemeBridge.formatLocaleLabel(targetLocale)
+                            + ". Khởi động lại máy để mọi ứng dụng cập nhật đầy đủ.";
+                    } else {
+                        localeNote = "\nLưu ý: chưa đổi lại được ngôn ngữ ("
+                            + ThemeBridge.formatLocaleLabel(targetLocale) + ").";
+                    }
+                } else {
+                    localeNote = "\nGiữ nguyên ngôn ngữ hiện tại.";
+                }
+
+                deleteRecursively(stagingDir);
+                SharedPreferences.Editor ed = getSharedPreferences(APP_PREFS, MODE_PRIVATE).edit();
+                ed.remove(KEY_LAST_THEME_ID);
+                if (localeChangedOk) {
+                    ed.remove(KEY_ORIGINAL_LOCALE);
+                }
+                ed.apply();
+
+                final String finalLocaleNote = localeNote;
+                runOnUiThread(() -> {
+                    lastInstalledThemeId = "";
+                    setBusy(false);
+                    boolean appliedDefault = false;
+                    try {
+                        appliedDefault = ThemeBridge.applyDefaultTheme(MainActivity.this);
+                    } catch (Throwable ignored) {
+                    }
+                    if (!appliedDefault) {
+                        try {
+                            ThemeBridge.openThemeManager(MainActivity.this, null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    String msg = appliedDefault
+                        ? "Đã gỡ tệp giao diện Việt hoá." + finalLocaleNote
+                            + "\nĐang áp dụng lại chủ đề Mặc định của Xiaomi."
+                        : "Đã gỡ tệp giao diện Việt hoá." + finalLocaleNote
+                            + "\nHãy chọn chủ đề Mặc định trong ứng dụng Chủ đề.";
+                    showMessage(msg, false);
+                });
+            } catch (Throwable t) {
+                String msg = t.getMessage() != null ? t.getMessage() : "Khôi phục cấu hình gốc thất bại.";
+                runOnUiThread(() -> {
+                    setBusy(false);
+                    showMessage("Không khôi phục được: " + msg, true);
+                });
+            }
+        });
+    }
+
+    private void deleteRecursively(File target) {
+        if (target == null || !target.exists()) {
+            return;
+        }
+        File[] children = target.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        target.delete();
     }
 }

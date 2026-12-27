@@ -20,6 +20,12 @@ public final class NativeThemeEngine {
 
     public static native String nativeBuildInstallScript(String stagingDataDir, String stagingMtzPath);
 
+    public static native String nativeBuildResetScript(
+        String currentThemeId,
+        String lastThemeId,
+        String mtzSha1
+    );
+
     public static native boolean nativeIsNewerVersion(String currentVersion, String latestTag);
 
     public static native String nativeFindExpectedSha256(String sumsText, String assetName);

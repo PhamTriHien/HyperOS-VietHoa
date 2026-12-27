@@ -18,6 +18,7 @@ Bộ công cụ trích xuất, Việt hoá toàn diện giao diện gốc **Hype
   - Tích hợp sẵn gói giao diện `.mtz`, kiểm tra toàn vẹn SHA-256 trước khi nạp.
   - **Tự động nạp & áp dụng 1 chạm** thẳng vào ứng dụng **Chủ đề** (khắc phục lỗi *"Unfortunately, our server is down"* bằng đường dẫn nội bộ hợp lệ).
   - Tự động đổi ngôn ngữ hệ thống mặc định sang **Tiếng Việt (`vi-VN`)** bằng `settings put system system_locales vi-VN` + `cmd locale set-device-locale vi-VN`.
+  - **Khôi phục cấu hình gốc 1 chạm:** gỡ sạch toàn bộ tệp Việt hoá đã nạp (không ảnh hưởng chủ đề gốc hay chủ đề khác), tự động áp dụng lại chủ đề **Mặc định** của Xiaomi và khôi phục ngôn ngữ ban đầu.
   - **Tự động kiểm tra bản cập nhật mới** từ GitHub Releases (`PhamTriHien/HyperOS-VietHoa`), xác minh bắt buộc theo `SHA256SUMS.txt` và lưu tệp APK đã xác minh vào thư mục `Download/` rồi mở Tải xuống để người dùng tự cài đặt.
 
 ## Hướng dẫn cài đặt trên điện thoại Xiaomi / Redmi / POCO

@@ -8,9 +8,14 @@ import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import java.util.Locale;
+import java.util.regex.Pattern;
 
 public final class ThemeBridge {
     public static final String THEME_MANAGER_PKG = "com.android.thememanager";
+    public static final String DEFAULT_THEME_ID = "0";
+    private static final Pattern BCP47_PATTERN =
+        Pattern.compile("^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$");
 
     public enum Status {
         READY_ADB_TLS,
@@ -110,6 +115,10 @@ public final class ThemeBridge {
         return launchLocalThemeUri(ctx, themeId, true);
     }
 
+    public static boolean applyDefaultTheme(Context ctx) {
+        return autoApplyTheme(ctx, DEFAULT_THEME_ID);
+    }
+
     public static boolean openThemeDetail(Context ctx, String themeId) {
         if (launchLocalThemeUri(ctx, themeId, false)) {
             return true;
@@ -195,11 +204,87 @@ public final class ThemeBridge {
         }
     }
 
-    public static ExecResult setVietnameseLocale(Context ctx) throws Exception {
-        String cmd = "settings put system system_locales vi-VN; "
-            + "cmd locale set-device-locale vi-VN 2>/dev/null || true; "
-            + "setprop persist.sys.locale vi-VN 2>/dev/null || true; "
+    public static String normalizePrimaryLocale(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "null".equalsIgnoreCase(trimmed)) {
+            return "";
+        }
+        int comma = trimmed.indexOf(',');
+        String first = (comma >= 0 ? trimmed.substring(0, comma) : trimmed).trim().replace('_', '-');
+        if (!BCP47_PATTERN.matcher(first).matches()) {
+            return "";
+        }
+        return first;
+    }
+
+    public static String formatLocaleLabel(String localeTag) {
+        String norm = normalizePrimaryLocale(localeTag);
+        if (norm.isEmpty()) {
+            return localeTag == null ? "" : localeTag.trim();
+        }
+        String lower = norm.toLowerCase(Locale.ROOT);
+        if (lower.equals("en-us") || lower.equals("en-gb") || lower.equals("en")) {
+            return "Tiếng Anh (" + norm + ")";
+        }
+        if (lower.equals("zh-cn") || lower.equals("zh-hans") || lower.equals("zh")) {
+            return "Tiếng Trung giản thể (" + norm + ")";
+        }
+        if (lower.equals("zh-tw") || lower.equals("zh-hk") || lower.equals("zh-hant")) {
+            return "Tiếng Trung phồn thể (" + norm + ")";
+        }
+        if (lower.equals("vi-vn") || lower.equals("vi")) {
+            return "Tiếng Việt (" + norm + ")";
+        }
+        return norm;
+    }
+
+    public static String detectCurrentLocale(Context ctx) {
+        try {
+            ExecResult r = execPrivileged(
+                ctx,
+                "echo \"$(settings get system system_locales)|$(getprop persist.sys.locale)|$(getprop ro.product.locale)\""
+            );
+            if (r.exitCode == 0 && r.stdout != null) {
+                String[] parts = r.stdout.trim().split("\\|", -1);
+                for (String p : parts) {
+                    String norm = normalizePrimaryLocale(p);
+                    if (!norm.isEmpty()) {
+                        return norm;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    public static String detectFactoryLocale(Context ctx) {
+        try {
+            ExecResult r = execPrivileged(ctx, "getprop ro.product.locale");
+            if (r.exitCode == 0 && r.stdout != null) {
+                return normalizePrimaryLocale(r.stdout);
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    public static ExecResult setDeviceLocale(Context ctx, String localeTag) throws Exception {
+        String safe = normalizePrimaryLocale(localeTag);
+        if (safe.isEmpty()) {
+            throw new IllegalArgumentException("Mã ngôn ngữ không hợp lệ.");
+        }
+        String cmd = "settings put system system_locales '" + safe + "'; "
+            + "cmd locale set-device-locale '" + safe + "' 2>/dev/null || true; "
+            + "setprop persist.sys.locale '" + safe + "' 2>/dev/null || true; "
             + "getprop persist.sys.locale";
         return execPrivileged(ctx, cmd);
+    }
+
+    public static ExecResult setVietnameseLocale(Context ctx) throws Exception {
+        return setDeviceLocale(ctx, "vi-VN");
     }
 }

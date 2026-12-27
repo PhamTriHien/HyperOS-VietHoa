@@ -10,8 +10,8 @@ use serde_json::json;
 use crate::adb_client::{exec_shell, probe_adb};
 use crate::adb_pairing::pair_wireless;
 use crate::mtz_importer::{
-    build_install_script, find_expected_sha256, inspect_mtz, is_newer_version, prepare_theme_data,
-    verify_sha256,
+    build_install_script, build_reset_script, find_expected_sha256, inspect_mtz, is_newer_version,
+    prepare_theme_data, verify_sha256,
 };
 
 static LOGGER_INIT: Once = Once::new();
@@ -149,6 +149,26 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeBuildInstallS
         Ok::<String, String>(build_install_script(&data_str, &mtz_str))
     }))
     .unwrap_or_else(|_| Err(String::new()))
+    .unwrap_or_default();
+
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeBuildResetScript(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    current_theme_id: JString<'_>,
+    last_theme_id: JString<'_>,
+    mtz_sha1: JString<'_>,
+) -> jstring {
+    init_logger_once();
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let cur_id: String = env.get_string(&current_theme_id).ok().map(Into::into).unwrap_or_default();
+        let last_id: String = env.get_string(&last_theme_id).ok().map(Into::into).unwrap_or_default();
+        let sha1: String = env.get_string(&mtz_sha1).ok().map(Into::into).unwrap_or_default();
+        build_reset_script(&cur_id, &last_id, &sha1)
+    }))
     .unwrap_or_default();
 
     to_jstring(&mut env, &out)
