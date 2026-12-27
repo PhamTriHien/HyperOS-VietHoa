@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
+import zipfile
 
 WORK_ROOT = Path(r"C:\HyperOS_Theme_VH")
 WATERFALL_EXTRACTED = WORK_ROOT / "extracted"
@@ -125,8 +127,11 @@ WATERFALL_ARRAY_MODULES = {
 
 PKG_PREFIXES = (
     "com.android.",
+    "com.google.android.documentsui",
+    "com.hyper.",
     "com.miui.",
     "com.miuix.",
+    "com.mfashiongallery.",
     "com.xiaomi.",
     "miui.",
     "com.lbe.",
@@ -182,7 +187,6 @@ EXCLUDE_EXACT = {
     "com.xiaomi.xmsf",
     "com.xiaomi.xmsfkeeper",
     "com.xiaomi.continuity.sdkapp",
-    "com.xiaomi.gamecenter.sdk.service",
     "com.xiaomi.micloud.sdk",
     "com.xiaomi.touchservice",
     "com.xiaomi.ugd",
@@ -190,7 +194,6 @@ EXCLUDE_EXACT = {
     "com.xiaomi.cameramind",
     "com.xiaomi.cameratools",
     "com.xiaomi.type",
-    "com.xiaomi.healthkit",
 }
 EXCLUDE_PREFIXES = (
     "com.android.cts.",
@@ -681,10 +684,51 @@ def discover_and_pull_apks(adb: str) -> list[tuple[str, str, list[Path]]]:
     return pulled
 
 
+def extract_xml_referenced_strings(aapt2: str, apk_paths: list[Path]) -> set[str]:
+    id_to_str: dict[int, str] = {}
+    for apk in apk_paths:
+        proc = subprocess.run(
+            [aapt2, "dump", "resources", str(apk)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            m = re.match(r"^\s*resource\s+(0x[0-9a-fA-F]+)\s+string/(\S+)", line)
+            if m:
+                id_to_str[int(m.group(1), 16)] = m.group(2)
+    if not id_to_str:
+        return set()
+    refs: set[str] = set()
+    for apk in apk_paths:
+        try:
+            with zipfile.ZipFile(apk) as zf:
+                for name in zf.namelist():
+                    if not (name.startswith("res/") and name.endswith(".xml")):
+                        continue
+                    data = zf.read(name)
+                    for off in range(0, len(data) - 3, 4):
+                        val = struct.unpack_from("<I", data, off)[0]
+                        s_name = id_to_str.get(val)
+                        if s_name is not None:
+                            refs.add(s_name)
+        except zipfile.BadZipFile:
+            continue
+    return refs
+
+
 def merge_module_resources(
     aapt2: str,
+    mod: str,
     apk_paths: list[Path],
-) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, list[str]]]]:
+) -> tuple[
+    dict[str, dict[str, str]],
+    dict[str, dict[str, list[str]]],
+    set[str],
+]:
     merged_str: dict[str, dict[str, str]] = {}
     merged_arr: dict[str, dict[str, list[str]]] = {}
     for apk in apk_paths:
@@ -697,7 +741,8 @@ def merge_module_resources(
             target = merged_arr.setdefault(k, {})
             for cfg, v in d.items():
                 target.setdefault(cfg, v)
-    return merged_str, merged_arr
+    xml_refs = extract_xml_referenced_strings(aapt2, apk_paths) if mod in MODULE_MAX_STRINGS else set()
+    return merged_str, merged_arr, xml_refs
 
 
 def cmd_extract() -> int:
@@ -714,14 +759,19 @@ def cmd_extract() -> int:
     raw_modules: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
         fut_map = {
-            pool.submit(merge_module_resources, aapt2, apk_paths): (pkg, mod)
+            pool.submit(merge_module_resources, aapt2, mod, apk_paths): (pkg, mod)
             for pkg, mod, apk_paths in pulled
         }
         done = 0
         for fut in as_completed(fut_map):
             pkg, mod = fut_map[fut]
-            strs, arrs = fut.result()
-            raw_modules[mod] = {"pkg": pkg, "strings": strs, "arrays": arrs}
+            strs, arrs, xml_refs = fut.result()
+            raw_modules[mod] = {
+                "pkg": pkg,
+                "strings": strs,
+                "arrays": arrs,
+                "xml_refs": xml_refs,
+            }
             done += 1
             if done % 25 == 0 or done == len(pulled):
                 print(f"  Parsed {done}/{len(pulled)} modules", flush=True)
@@ -734,13 +784,11 @@ def cmd_extract() -> int:
     resolved_arrays: dict[str, dict[str, dict]] = {}
     stats = Counter()
 
-    # Pass 1: Tier 1 & Tier 2
-    for mod in sorted(raw_modules):
-        strs = raw_modules[mod]["strings"]
+    def _pass1_strings(scope_name: str, strs: dict[str, dict[str, str]]) -> dict[str, dict]:
         mod_res: dict[str, dict] = {}
         for key, d in strs.items():
             en, zh, vi = get_source_fields(d)
-            wf_val = wf_exact.get((mod, key))
+            wf_val = wf_exact.get((scope_name, key))
             src_ref = en if en is not None else zh
 
             # Tier 1: Native APK vi
@@ -790,7 +838,11 @@ def cmd_extract() -> int:
                 continue
 
             mod_res[key] = {"tier": 0, "en": en, "zh": zh}
-        resolved_strings[mod] = mod_res
+        return mod_res
+
+    # Pass 1: Tier 1 & Tier 2
+    for mod in sorted(raw_modules):
+        resolved_strings[mod] = _pass1_strings(mod, raw_modules[mod]["strings"])
 
     tm_en = {k: cnt.most_common(1)[0][0] for k, cnt in tm_en_counts.items()}
     tm_zh = {k: cnt.most_common(1)[0][0] for k, cnt in tm_zh_counts.items()}
@@ -798,7 +850,8 @@ def cmd_extract() -> int:
 
     # Pass 2: Tier 3 (TM) & Tier 4 (Translate queue)
     unique_queue: dict[tuple[str, str], dict] = {}
-    for mod, mod_res in resolved_strings.items():
+
+    def _pass2_strings(mod_res: dict[str, dict]) -> None:
         for key, info in list(mod_res.items()):
             if info["tier"] != 0:
                 continue
@@ -863,12 +916,11 @@ def cmd_extract() -> int:
             if qkey not in unique_queue:
                 unique_queue[qkey] = {"sl": sl, "src": src_text}
 
-    # Resolve string-arrays
-    for mod in sorted(raw_modules):
-        arrs = raw_modules[mod]["arrays"]
-        mod_arr_res: dict[str, dict] = {}
-        wf_mod_arr = wf_arrays.get(mod, {})
+    for mod_res in resolved_strings.values():
+        _pass2_strings(mod_res)
 
+    def _resolve_arrays(arrs: dict[str, dict[str, list[str]]], wf_mod_arr: dict[str, list[str]]) -> dict[str, dict]:
+        mod_arr_res: dict[str, dict] = {}
         # Preserve Waterfall's verified arrays for lunar calendar etc.
         for name, items in wf_mod_arr.items():
             mod_arr_res[name] = {"tier": 2, "vi": items}
@@ -918,22 +970,33 @@ def cmd_extract() -> int:
                     if ok:
                         mod_arr_res[name] = {"tier": 4, "items": item_specs}
                         stats["arr_tier4"] += 1
+        return mod_arr_res
+
+    # Resolve string-arrays
+    for mod in sorted(raw_modules):
+        mod_arr_res = _resolve_arrays(raw_modules[mod]["arrays"], wf_arrays.get(mod, {}))
         if mod_arr_res:
             resolved_arrays[mod] = mod_arr_res
 
     en_q = sum(1 for v in unique_queue.values() if v["sl"] == "en")
     zh_q = sum(1 for v in unique_queue.values() if v["sl"] == "zh-CN")
 
+    modules_out: dict[str, dict] = {}
+    for mod in sorted(raw_modules):
+        has_any = bool(resolved_strings[mod] or resolved_arrays.get(mod))
+        if not has_any:
+            continue
+        mod_entry: dict = {
+            "pkg": raw_modules[mod]["pkg"],
+            "strings": resolved_strings[mod],
+            "arrays": resolved_arrays.get(mod, {}),
+        }
+        if mod in MODULE_MAX_STRINGS and raw_modules[mod]["xml_refs"]:
+            mod_entry["xml_refs"] = sorted(raw_modules[mod]["xml_refs"])
+        modules_out[mod] = mod_entry
+
     catalog = {
-        "modules": {
-            mod: {
-                "pkg": raw_modules[mod]["pkg"],
-                "strings": resolved_strings[mod],
-                "arrays": resolved_arrays.get(mod, {}),
-            }
-            for mod in sorted(raw_modules)
-            if resolved_strings[mod] or resolved_arrays.get(mod)
-        },
+        "modules": modules_out,
         "stats": dict(stats),
         "queue_counts": {"en": en_q, "zh-CN": zh_q, "total": len(unique_queue)},
     }
@@ -1233,8 +1296,8 @@ def cmd_translate() -> int:
     seen_en: set[str] = set()
     seen_zh: set[str] = set()
 
-    for mod_data in catalog["modules"].values():
-        for info in mod_data["strings"].values():
+    def _collect_scope(scope_data: dict) -> None:
+        for info in scope_data.get("strings", {}).values():
             if info.get("tier") == 4:
                 sl, src = info["sl"], info["src"]
                 if info.get("alt_zh") and src not in alt_zh_map:
@@ -1248,7 +1311,7 @@ def cmd_translate() -> int:
                 elif sl == "zh-CN" and src not in seen_zh:
                     seen_zh.add(src)
                     needed_zh.append(src)
-        for arr_info in mod_data.get("arrays", {}).values():
+        for arr_info in scope_data.get("arrays", {}).values():
             if arr_info.get("tier") == 4:
                 for it in arr_info["items"]:
                     if it.get("tier") == 4:
@@ -1264,6 +1327,9 @@ def cmd_translate() -> int:
                         elif sl == "zh-CN" and src not in seen_zh:
                             seen_zh.add(src)
                             needed_zh.append(src)
+
+    for mod_data in catalog["modules"].values():
+        _collect_scope(mod_data)
 
     batches: list[tuple[str, list[str]]] = []
     for b in _make_batches(needed_en):
@@ -1359,19 +1425,22 @@ def _write_theme_values_xml(
     arrays: dict[str, list[str]],
     pkg_attr: str | None = None,
 ) -> None:
-    pkg_frag = f' package="{xml_escape(pkg_attr)}"' if pkg_attr else ""
+    def _emit_block(lines: list[str], s_map: dict[str, str], a_map: dict[str, list[str]], pkg: str | None) -> None:
+        pkg_frag = f' package="{xml_escape(pkg)}"' if pkg else ""
+        for name in sorted(s_map):
+            val = xml_escape(clean_xml_text(s_map[name]))
+            lines.append(f'    <string name="{xml_escape(name)}"{pkg_frag}>{val}</string>')
+        for name in sorted(a_map):
+            lines.append(f'    <string-array name="{xml_escape(name)}"{pkg_frag}>')
+            for item in a_map[name]:
+                lines.append(f"        <item>{xml_escape(clean_xml_text(item))}</item>")
+            lines.append("    </string-array>")
+
     lines = [
         "<?xml version='1.0' encoding='UTF-8'?>",
         f'<MIUI_Theme_Values template="{template}">',
     ]
-    for name in sorted(strings):
-        val = xml_escape(clean_xml_text(strings[name]))
-        lines.append(f'    <string name="{xml_escape(name)}"{pkg_frag}>{val}</string>')
-    for name in sorted(arrays):
-        lines.append(f'    <string-array name="{xml_escape(name)}"{pkg_frag}>')
-        for item in arrays[name]:
-            lines.append(f"        <item>{xml_escape(clean_xml_text(item))}</item>")
-        lines.append("    </string-array>")
+    _emit_block(lines, strings, arrays, pkg_attr)
     lines.append("</MIUI_Theme_Values>")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1395,6 +1464,15 @@ FW_MIUI_PRIORITY_PREFIXES = (
     "android_ringtone_",
     "activity_package_delete_",
     "apply_password_",
+    "freeform_",
+    "popup_",
+    "hovermode_",
+    "autofill_",
+    "resolver_",
+    "back_tap",
+    "back_double_tap",
+    "back_triple_tap",
+    "battery_authentic_",
 )
 FW_MIUI_SKIP_SUBSTRS = (
     "alipay",
@@ -1409,22 +1487,25 @@ FW_MIUI_SKIP_SUBSTRS = (
     "asus",
     "ringtone_",
 )
-FW_MIUI_MAX_STRINGS = 60
+FW_MIUI_MAX_STRINGS = 380
 
-FW_RES_MAX_STRINGS = 60
+FW_RES_MAX_STRINGS = 450
 WF_FALLBACK_EXCLUDE = {"framework-res", "framework-miui-res", "com.miui.core", "com.miui.hybrid"}
+WF_FALLBACK_MAX_CAPPED = 300
 SKIP_TIER1_MODULES = {"com.android.camera"}
 MODULE_MAX_STRINGS = {
     "com.android.settings": 6800,
-    "com.miui.securitycenter": 4400,
-    "com.android.browser": 2200,
-    "com.miui.voiceassist": 1800,
-    "com.miui.mediaeditor": 2000,
-    "com.xiaomi.market": 2000,
-    "com.android.systemui": 2700,
+    "com.miui.securitycenter": 6800,
+    "com.android.browser": 3200,
+    "com.miui.voiceassist": 3000,
+    "com.miui.mediaeditor": 3400,
+    "com.xiaomi.market": 3100,
+    "com.android.systemui": 2800,
 }
 MEGA_NOISE_PREFIXES = (
+    "abc_menu_",
     "accessibility_",
+    "apn_name_",
     "keywords_",
     "a11y_",
     "tts_",
@@ -1437,10 +1518,10 @@ MEGA_NOISE_PREFIXES = (
     "sar_",
     "appfunc_",
     "supervision_",
+    "surpport_",
     "ldp_",
     "chinese_",
     "miheadset_",
-    "zen_",
     "eap_",
     "ca_cert",
     "wapi_",
@@ -1467,7 +1548,27 @@ MEGA_NOISE_PREFIXES = (
     "mivideo_",
     "mibi_",
     "xm_",
+    "m3c_",
+    "exo_",
+    "the_",
+    "search_keyword_",
+    "solar_term_",
+    "earthly_branch_",
+    "heavenly_stem_",
+    "eras_",
+    "chinese_symbol_animals_",
+    "abc_",
+    "financed_",
+    "enterprise_",
+    "page_agnostic_",
+    "cooler_",
 )
+STRUCT_UI_TOKENS = ("title", "summary", "description", "header", "category", "label")
+SHORT_UI_STATES = {
+    "tắt", "bật", "đang tắt", "đang bật", "đã bật", "đã tắt",
+    "đã kết nối", "đã ngắt kết nối", "chưa kết nối",
+    "không có", "mặc định", "tự động", "hủy", "xong", "đóng", "tiếp", "quay lại",
+}
 MEGA_UI_TOKENS = (
     "title",
     "header",
@@ -1609,6 +1710,8 @@ FW_RES_PRIORITY_KEYS = {
     "reset",
     "retry",
     "continue",
+    "copyUrl",
+    "search_go",
     "settings",
     "help",
 }
@@ -1663,6 +1766,9 @@ FW_RES_SKIP_SUBSTRS = (
     "emergency",
     "common_last_name",
     "date_and_time",
+    "mediasize_",
+    "satellite_",
+    "oper_",
 )
 
 
@@ -1719,6 +1825,7 @@ def cmd_build() -> int:
                 key=lambda kv: (
                     0 if kv[0].startswith(FW_MIUI_PRIORITY_PREFIXES) else 1,
                     0 if kv[1]["tier"] == 2 else 1,
+                    len(kv[1].get("src", "")),
                     kv[0],
                 ),
             )
@@ -1757,8 +1864,9 @@ def cmd_build() -> int:
             fw_items = sorted(
                 mod_data["strings"].items(),
                 key=lambda kv: (
-                    0 if (kv[0] in FW_RES_PRIORITY_KEYS or kv[0].startswith(FW_RES_PRIORITY_PREFIXES)) else 1,
+                    0 if kv[0] in FW_RES_PRIORITY_KEYS else (1 if kv[0].startswith(FW_RES_PRIORITY_PREFIXES) else 2),
                     0 if kv[1]["tier"] == 3 else 1,
+                    len(kv[1].get("src", "")),
                     kv[0],
                 ),
             )
@@ -1826,8 +1934,10 @@ def cmd_build() -> int:
                 used_stats[f"tier{tier}"] += 1
 
             # Supplement HyperOS 1-3 & shared MIUIX/core keys missing from HyperOS 4 APKs
+            cap = MODULE_MAX_STRINGS.get(mod)
+            wf_fb_count = 0
             if mod not in WF_FALLBACK_EXCLUDE:
-                for wf_key, wf_val in wf_by_mod.get(mod, {}).items():
+                for wf_key, wf_val in sorted(wf_by_mod.get(mod, {}).items()):
                     if wf_key in out_strings or TECH_KEY_RE.search(wf_key):
                         continue
                     wf_vi = clean_xml_text(wf_val)
@@ -1835,25 +1945,45 @@ def cmd_build() -> int:
                         continue
                     if is_unsafe_technical_entry(wf_key, wf_vi, wf_vi, 2):
                         continue
+                    if cap is not None and wf_fb_count >= WF_FALLBACK_MAX_CAPPED:
+                        continue
                     out_strings[wf_key] = wf_vi
-                    cand_tiers[wf_key] = 2
+                    cand_tiers[wf_key] = 99
+                    wf_fb_count += 1
                     used_stats["tier2_wf_fb"] += 1
 
-            cap = MODULE_MAX_STRINGS.get(mod)
             if cap is not None and len(out_strings) > cap:
-                ranked = sorted(
-                    out_strings.items(),
-                    key=lambda kv: (
-                        0 if cand_tiers.get(kv[0], 4) == 2 else 1,
-                        0 if (mod == "com.miui.securitycenter" and ("gb_" in kv[0].lower() or "game" in kv[0].lower() or "gtb_" in kv[0].lower())) else 1,
-                        0 if not kv[0].lower().startswith(MEGA_NOISE_PREFIXES) else 2,
-                        0 if len(kv[1]) <= 45 else (1 if len(kv[1]) <= 90 else 2),
-                        0 if any(tok in kv[0].lower() for tok in MEGA_UI_TOKENS) else 1,
-                        0 if cand_tiers.get(kv[0], 4) == 3 else 1,
-                        len(kv[1]),
-                        kv[0],
-                    ),
-                )
+                xml_refs = set(mod_data.get("xml_refs", []))
+
+                def _rank_key(kv: tuple[str, str]) -> tuple[int, int, int, int, int, int, str]:
+                    k, v = kv
+                    kl = k.lower()
+                    t = cand_tiers.get(k, 4)
+                    is_search_synonym = kl.startswith("search_") and (";" in v) and (k not in xml_refs)
+                    is_noise = kl.startswith(MEGA_NOISE_PREFIXES) or is_search_synonym
+                    is_game_priority = mod == "com.miui.securitycenter" and (
+                        "gb_" in kl or "game" in kl or "gtb_" in kl
+                    )
+                    is_struct_ui = any(tok in kl for tok in STRUCT_UI_TOKENS)
+                    if (k in xml_refs and not is_noise) or is_game_priority:
+                        bucket = 0
+                    elif not is_noise and (
+                        (t == 2 and is_struct_ui and len(v) <= 95)
+                        or (t in (2, 3) and v.strip().lower() in SHORT_UI_STATES)
+                    ):
+                        bucket = 1
+                    elif t == 2 and not is_noise:
+                        bucket = 2
+                    elif t != 99:
+                        bucket = 3
+                    else:
+                        bucket = 4
+                    tier_rank = 0 if t in (1, 2, 3) else (1 if t == 4 else 2)
+                    len_bucket = 0 if len(v) <= 45 else (1 if len(v) <= 95 else 2)
+                    tok_rank = 0 if any(tok in kl for tok in MEGA_UI_TOKENS) else 1
+                    return (bucket, 2 if is_noise else 0, tier_rank, len_bucket, tok_rank, len(v), k)
+
+                ranked = sorted(out_strings.items(), key=_rank_key)
                 out_strings = dict(ranked[:cap])
 
         for name, arr_info in mod_data.get("arrays", {}).items():
@@ -1926,8 +2056,20 @@ def cmd_build() -> int:
 
         mod_dir = OUTPUT_THEME_DIR / mod
         pkg_attr = "android" if mod == "framework-res" else ("android.miui" if mod == "framework-miui-res" else None)
-        _write_theme_values_xml(mod_dir / "theme_values.xml", "LightTemplate", out_strings, out_arrays, pkg_attr)
-        _write_theme_values_xml(mod_dir / "nightmode" / "theme_values.xml", "DarkTemplate", out_strings, out_arrays, pkg_attr)
+        _write_theme_values_xml(
+            mod_dir / "theme_values.xml",
+            "LightTemplate",
+            out_strings,
+            out_arrays,
+            pkg_attr,
+        )
+        _write_theme_values_xml(
+            mod_dir / "nightmode" / "theme_values.xml",
+            "DarkTemplate",
+            out_strings,
+            out_arrays,
+            pkg_attr,
+        )
         manifest_inner[mod] = {
             "compress_type": 8,
             "dirs": ["nightmode/"],

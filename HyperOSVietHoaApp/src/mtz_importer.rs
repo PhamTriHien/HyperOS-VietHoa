@@ -22,6 +22,7 @@ const LEGACY_V102_PREV_THEME_ID: &str = "5dbbe1b5-56f7-4c95-87d5-8ffcdd93f68c";
 const LEGACY_V102_PREV2_THEME_ID: &str = "76693d15-f45c-4045-b42b-0097b66fb5c7";
 const LEGACY_V102_PREV3_THEME_ID: &str = "64851db2-0078-4722-a927-699b1fff29a5";
 const LEGACY_V102_PREV4_THEME_ID: &str = "9a57e7b0-57dd-45ef-aa15-e93d4c8f7386";
+const LEGACY_V102_THEME_ID: &str = "d36e80f6-2c92-479d-b946-985197c3e68c";
 
 pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) -> (u32, String) {
     let platform = if (12..=18).contains(&platform_override) {
@@ -665,6 +666,7 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
     let old_v102_prev2_id = LEGACY_V102_PREV2_THEME_ID;
     let old_v102_prev3_id = LEGACY_V102_PREV3_THEME_ID;
     let old_v102_prev4_id = LEGACY_V102_PREV4_THEME_ID;
+    let old_v102_id = LEGACY_V102_THEME_ID;
     format!(
         "set -e\n\
          BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
@@ -681,7 +683,8 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
                 \"$DEST/meta/theme/{old_v102_prev_id}.mrm\" \"$DEST/content/theme/{old_v102_prev_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev_id}\" \
                 \"$DEST/meta/theme/{old_v102_prev2_id}.mrm\" \"$DEST/content/theme/{old_v102_prev2_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev2_id}\" \
                 \"$DEST/meta/theme/{old_v102_prev3_id}.mrm\" \"$DEST/content/theme/{old_v102_prev3_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev3_id}\" \
-                \"$DEST/meta/theme/{old_v102_prev4_id}.mrm\" \"$DEST/content/theme/{old_v102_prev4_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev4_id}\" 2>/dev/null || true\n\
+                \"$DEST/meta/theme/{old_v102_prev4_id}.mrm\" \"$DEST/content/theme/{old_v102_prev4_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev4_id}\" \
+                \"$DEST/meta/theme/{old_v102_id}.mrm\" \"$DEST/content/theme/{old_v102_id}.mrc\" \"$DEST/preview/theme/{old_v102_id}\" 2>/dev/null || true\n\
          chmod -R a+rX \"$SRC_DATA\" 2>/dev/null || true\n\
          cp -rf \"$SRC_DATA\"/. \"$DEST\"/\n\
          cp -f \"$SRC_MTZ\" \"$SNAP\"\n\

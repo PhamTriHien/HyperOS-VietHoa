@@ -234,17 +234,18 @@ def cmd_pack(src_dir: Path, out_mtz: Path) -> int:
     return 0
 
 
-def _parse_strings_xml(xml_path: Path) -> tuple[dict[str, str], str | None]:
+def _parse_strings_xml(xml_path: Path) -> tuple[dict[tuple[str, str], str], str | None]:
     try:
         tree = ET.parse(xml_path)
     except ET.ParseError as exc:
         line, col = exc.position
         return {}, f"{line}:{col}: {exc}"
     root = tree.getroot()
-    strings: dict[str, str] = {}
+    strings: dict[tuple[str, str], str] = {}
     for elem in root.findall("string"):
+        pkg = elem.get("package", "")
         name = elem.get("name", "")
-        strings[name] = elem.text or ""
+        strings[(pkg, name)] = elem.text or ""
     return strings, None
 
 
@@ -271,8 +272,8 @@ def cmd_audit(src_dir: Path) -> int:
         light_xml = mod_dir / "theme_values.xml"
         dark_xml = mod_dir / "nightmode" / "theme_values.xml"
 
-        light_map: dict[str, str] = {}
-        dark_map: dict[str, str] = {}
+        light_map: dict[tuple[str, str], str] = {}
+        dark_map: dict[tuple[str, str], str] = {}
 
         if light_xml.is_file():
             light_map, err = _parse_strings_xml(light_xml)
@@ -284,10 +285,11 @@ def cmd_audit(src_dir: Path) -> int:
                 xml_errors.append(f"{mod_dir.name}/nightmode/theme_values.xml:{err}")
 
         vi_cnt = cjk_cnt = asc_cnt = 0
-        for key, val in light_map.items():
+        for (pkg, key), val in light_map.items():
+            label = f"{pkg}:{key}" if pkg else key
             if CJK_RE.search(val):
                 cjk_cnt += 1
-                cjk_hits.append((mod_dir.name, key, val))
+                cjk_hits.append((mod_dir.name, label, val))
             elif VI_ACCENT_RE.search(val):
                 vi_cnt += 1
             else:
