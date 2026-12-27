@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HyperOS Việt Hoá</string>
+    <string name="guard_service_desc">Giữ giao diện Tiếng Việt ổn định, ngăn hệ thống tự đặt lại về mặc định.</string>
 </resources>

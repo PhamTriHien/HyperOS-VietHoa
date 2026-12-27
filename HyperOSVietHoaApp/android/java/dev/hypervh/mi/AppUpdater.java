@@ -77,7 +77,7 @@ public final class AppUpdater {
         return "1.0.0";
     }
 
-    private static HttpURLConnection openGet(String rawUrl, String accept, String ua) throws Exception {
+    static HttpURLConnection openGet(String rawUrl, String accept, String ua) throws Exception {
         String current = rawUrl;
         for (int hop = 0; hop < MAX_REDIRECTS; hop++) {
             URL url = new URI(current).toURL();
@@ -113,7 +113,7 @@ public final class AppUpdater {
         throw new IllegalStateException("Quá nhiều lần chuyển hướng khi tải xuống.");
     }
 
-    private static String readText(String url, String accept, String ua) throws Exception {
+    static String readText(String url, String accept, String ua) throws Exception {
         HttpURLConnection conn = openGet(url, accept, ua);
         try (InputStream in = conn.getInputStream();
              ByteArrayOutputStream bos = new ByteArrayOutputStream()) {

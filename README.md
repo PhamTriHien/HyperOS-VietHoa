@@ -4,22 +4,23 @@ Bộ công cụ trích xuất, Việt hoá toàn diện giao diện gốc **Hype
 
 ## Tính năng chính
 
-- **Việt hoá gốc toàn hệ thống (`HyperOS_Stock_Full_VH.mtz`):**
-  - Trích xuất trực tiếp từ các APK hệ thống trên HyperOS CN (giữ nguyên biểu tượng, hình nền, màu sắc và hiệu ứng gốc).
-  - Đồng bộ chế độ **Sáng / Tối** (`theme_values.xml` ↔ `nightmode/theme_values.xml`), kèm font Roboto hỗ trợ đầy đủ dấu tiếng Việt (`74/74`).
+- **Việt hoá mặc định Xiaomi (`HyperOS_Stock_Full_VH.mtz`):**
+  - Trích xuất trực tiếp từ các APK hệ thống trên HyperOS CN (giữ nguyên 100% giao diện, biểu tượng, hình nền, màn hình khoá và phông chữ **MiSans** mặc định Xiaomi).
+  - Đồng bộ chế độ **Sáng / Tối** (`theme_values.xml` ↔ `nightmode/theme_values.xml`).
   - Bảo vệ toàn bộ biến định dạng (`%s`, `%1$d`, thẻ HTML) để tránh lỗi crash ứng dụng.
 - **Ứng dụng cài đặt Android (`HyperOS_VietHoa_Mi-vX.Y.Z-arm64.apk`):**
   - Tích hợp sẵn gói giao diện `.mtz`, kiểm tra toàn vẹn SHA-256 trước khi nạp.
-  - Nạp thẳng vào ứng dụng **Chủ đề** qua **Shizuku** (hoặc **Root**) chỉ với 1 chạm, đồng thời hỗ trợ lưu file `.mtz` ra `Download/` để nhập thủ công.
+  - **Tự động nạp & áp dụng 1 chạm** thẳng vào ứng dụng **Chủ đề** (khắc phục lỗi *"Unfortunately, our server is down"* khi áp dụng thủ công), kèm dịch vụ nền giữ giao diện ổn định không bị hệ thống đặt lại về mặc định.
+  - **Tự tải & cài Shizuku-Next** từ GitHub (`rushiranpise/Shizuku-Next`) ngay trong ứng dụng nếu máy chưa cài Shizuku.
   - Tự động đổi ngôn ngữ hệ thống mặc định sang **Tiếng Việt (`vi-VN`)** bằng `settings put system system_locales vi-VN` + `cmd locale set-device-locale vi-VN`.
   - **Tự động kiểm tra bản cập nhật mới** từ GitHub Releases (`PhamTriHien/HyperOS-VietHoa`), xác minh bắt buộc theo `SHA256SUMS.txt` và mở trình cài đặt cập nhật trực tiếp.
 
 ## Hướng dẫn cài đặt trên điện thoại Xiaomi / Redmi / POCO
 
 1. Tải `HyperOS_VietHoa_Mi-vX.Y.Z-arm64.apk` từ trang [Releases](https://github.com/PhamTriHien/HyperOS-VietHoa/releases/latest) và cài đặt.
-2. Mở **Shizuku** và khởi động dịch vụ (hoặc dùng máy đã Root).
-3. Mở **HyperOS Việt Hoá** → nhấn **Cấp quyền** → nhấn **Cài đặt Việt hoá ngay**.
-4. Nhấn **Mở Chủ đề** → **Hồ sơ** → **Chủ đề** → chọn **HyperOS Stock Việt Hoá Full** → **Áp dụng**.
+2. Mở **HyperOS Việt Hoá**. Nếu máy chưa có **Shizuku**, nhấn **Tải & Cài Shizuku-Next** ngay trong ứng dụng.
+3. Mở **Shizuku-Next**, bật Gỡ lỗi không dây và nhấn **Khởi động**.
+4. Quay lại **HyperOS Việt Hoá** → nhấn **Cấp quyền** → nhấn **Cài đặt & Áp dụng Việt hoá**.
 5. Khởi động lại máy để ngôn ngữ mặc định `vi-VN` áp dụng đầy đủ cho mọi ứng dụng.
 
 ## Hợp đồng tệp phát hành (dành cho tự động cập nhật)

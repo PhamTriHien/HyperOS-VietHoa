@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import java.io.ByteArrayOutputStream;
@@ -19,6 +20,7 @@ import rikka.shizuku.Shizuku;
 public final class ShizukuBridge {
     public static final String SHIZUKU_PKG = "moe.shizuku.privileged.api";
     public static final String THEME_MANAGER_PKG = "com.android.thememanager";
+    public static final String GUARD_SERVICE_COMPONENT = "dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService";
     public static final int REQUEST_CODE = 1001;
 
     public enum Status {
@@ -163,6 +165,57 @@ public final class ShizukuBridge {
             return true;
         }
         return false;
+    }
+
+    public static boolean autoApplyTheme(Context ctx, String themeId) {
+        return launchLocalThemeUri(ctx, themeId, true);
+    }
+
+    public static boolean openThemeDetail(Context ctx, String themeId) {
+        if (launchLocalThemeUri(ctx, themeId, false)) {
+            return true;
+        }
+        return openThemeManager(ctx, null);
+    }
+
+    private static boolean launchLocalThemeUri(Context ctx, String themeId, boolean autoApply) {
+        if (themeId == null || themeId.trim().isEmpty()) {
+            return false;
+        }
+        Intent intent = new Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("ViewLocalResource://view.local.resource#" + themeId.trim())
+        );
+        intent.setPackage(THEME_MANAGER_PKG);
+        intent.addCategory(Intent.CATEGORY_DEFAULT);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        intent.putExtra("REQUEST_RESOURCE_CODE", "theme");
+        intent.putExtra("REQUEST_SOURCE_TYPE", 1);
+        intent.putExtra("REQUEST_APPLY_EVENT", autoApply);
+        ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
+        if (resolved == null) {
+            return false;
+        }
+        ctx.startActivity(intent);
+        return true;
+    }
+
+    public static ExecResult enableThemeGuard(Context ctx) throws Exception {
+        String pkg = ctx.getPackageName();
+        String svc = GUARD_SERVICE_COMPONENT;
+        String cmd = "appops set " + pkg + " ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; "
+            + "cur=$(settings get secure enabled_accessibility_services 2>/dev/null || true); "
+            + "case \":$cur:\" in "
+            + "  *:\"" + svc + "\":*) ;; "
+            + "  *) if [ -z \"$cur\" ] || [ \"$cur\" = \"null\" ]; then "
+            + "       settings put secure enabled_accessibility_services '" + svc + "'; "
+            + "     else "
+            + "       settings put secure enabled_accessibility_services \"$cur:" + svc + "\"; "
+            + "     fi ;; "
+            + "esac; "
+            + "settings put secure accessibility_enabled 1; "
+            + "settings get secure enabled_accessibility_services";
+        return execPrivileged(cmd);
     }
 
     public static ExecResult setVietnameseLocale() throws Exception {

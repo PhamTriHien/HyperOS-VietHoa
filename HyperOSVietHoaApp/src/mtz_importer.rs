@@ -11,8 +11,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const ZIP_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const THEME_PLATFORM: u32 = 17;
-const DEFAULT_ADAPTER_VERSION: &str = "3.2";
+const DEFAULT_ADAPTER_VERSION: &str = "4.0";
 const DEFAULT_FONT_WEIGHT: &str = "250,300,350,405,440,500,580,640,730,800";
+const SYSTEM_THEME_CONTENT_PREFIX: &str = "/system/../storage/emulated/0/Android/data/com.android.thememanager/files/MIUI/theme/.data/content/theme/";
+const LEGACY_V100_THEME_ID: &str = "c0c05659-cb18-4fe4-943f-43d61bfd6450";
+const LEGACY_V101_DRAFT_THEME_ID: &str = "7681960a-f916-482d-bed0-343abc1f8e17";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MtzSummary {
@@ -354,7 +357,7 @@ fn build_sub_mrm(
         is_single_resource: false,
         icons_count: None,
         font_weight,
-        price: 0,
+        price: -1,
         is_back_up_version: false,
         theme_type: 0,
         is_rear_screen_need_login: false,
@@ -522,14 +525,23 @@ pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<Prepar
         }
     }
 
-    // Copy outer .mtz as content/theme/<theme_id>.mrc
+    // Write a 0-byte marker at content/theme/<theme_id>.mrc matching ThemeManager's
+    // local theme format; contentPath uses the /system/../ traversal so DrmService.q()
+    // resolves locally as DRM_SUCCESS instead of hitting Xiaomi's online DRM server.
     let theme_mrc_path = data_dir.join("content").join("theme").join(format!("{theme_id}.mrc"));
-    fs::copy(mtz_path, &theme_mrc_path).map_err(|e| format!("Không sao chép được theme.mrc: {e}"))?;
+    write_bytes(&theme_mrc_path, &[])?;
     files_written += 1;
 
     preview_names.sort();
+    let thumb_names = if preview_names.iter().any(|n| n == "preview_lockscreen_mask_0.png") {
+        vec!["preview_lockscreen_mask_0.png".to_owned()]
+    } else if let Some(first) = preview_names.first() {
+        vec![first.clone()]
+    } else {
+        Vec::new()
+    };
     let mut thumb_map = BTreeMap::new();
-    thumb_map.insert("fallback".to_owned(), preview_names.clone());
+    thumb_map.insert("fallback".to_owned(), thumb_names);
     let mut prev_map = BTreeMap::new();
     prev_map.insert("fallback".to_owned(), preview_names);
 
@@ -561,7 +573,7 @@ pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<Prepar
         sub_resources,
         extra_meta: BTreeMap::new(),
         meta_path: None,
-        content_path: None,
+        content_path: Some(format!("{SYSTEM_THEME_CONTENT_PREFIX}{theme_id}.mrc")),
         rights_path: None,
         screen_ratio: None,
         support_home_search_bar: false,
@@ -614,6 +626,8 @@ fn sh_quote(s: &str) -> String {
 pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> String {
     let src_data = sh_quote(staging_data_dir);
     let src_mtz = sh_quote(staging_mtz_path);
+    let old_id = LEGACY_V100_THEME_ID;
+    let old_draft_id = LEGACY_V101_DRAFT_THEME_ID;
     format!(
         "set -e\n\
          BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
@@ -623,11 +637,14 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          SRC_DATA={src_data}\n\
          SRC_MTZ={src_mtz}\n\
          mkdir -p \"$DEST/meta\" \"$DEST/content\" \"$DEST/preview\" \"$DEST/rights\" \"$SNAP_DIR\"\n\
+         rm -rf \"$DEST/meta/theme/{old_id}.mrm\" \"$DEST/content/theme/{old_id}.mrc\" \"$DEST/preview/theme/{old_id}\" \
+                \"$DEST/meta/theme/{old_draft_id}.mrm\" \"$DEST/content/theme/{old_draft_id}.mrc\" \"$DEST/preview/theme/{old_draft_id}\" 2>/dev/null || true\n\
          cp -rf \"$SRC_DATA\"/. \"$DEST\"/\n\
          cp -f \"$SRC_MTZ\" \"$SNAP\"\n\
          find \"$DEST\" -type d -exec chmod 0775 {{}} + 2>/dev/null || true\n\
          find \"$DEST\" -type f -exec chmod 0664 {{}} + 2>/dev/null || true\n\
          chmod 0664 \"$SNAP\" 2>/dev/null || true\n\
+         am force-stop com.android.thememanager 2>/dev/null || true\n\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
          else\n\
@@ -800,6 +817,12 @@ mod tests {
             serde_json::from_slice(&fs::read(&theme_mrm_path).expect("read mrm")).expect("json");
         assert_eq!(theme_mrm["titles"]["vi_VN"], "HyperOS Test VH");
         assert_eq!(theme_mrm["platform"], 17);
+        assert_eq!(theme_mrm["miuiAdapterVersion"], "4.0");
+        assert_eq!(theme_mrm["price"], -1);
+        assert_eq!(
+            theme_mrm["contentPath"],
+            format!("{SYSTEM_THEME_CONTENT_PREFIX}{}.mrc", prepared.theme_id)
+        );
         let subs = theme_mrm["subResources"].as_array().expect("subResources");
         let codes: Vec<&str> = subs
             .iter()
@@ -814,6 +837,7 @@ mod tests {
 
         let script = build_install_script("/tmp/a'b", "/tmp/c.mtz");
         assert!(script.contains("'/tmp/a'\\''b'"));
+        assert!(script.contains("am force-stop com.android.thememanager"));
         assert!(script.contains("INSTALL_OK"));
 
         let _ = fs::remove_dir_all(&base);

@@ -41,10 +41,11 @@ DEFAULT_AAPT2 = Path(
 )
 
 STOCK_PREVIEWS = [
-    "preview_lockscreen_mask_0.png",
-    "preview_launcher_mask_0.png",
-    "preview_statusbar_mask_0.png",
-    "preview_statusbar_mask_1.png",
+    ("en_US_lockscreen_mask_0.png", "preview_lockscreen_mask_0.png"),
+    ("en_US_launcher_mask_0.png", "preview_launcher_mask_0.png"),
+    ("en_US_launcher_mask_1.png", "preview_launcher_mask_1.png"),
+    ("en_US_statusbar_mask_0.png", "preview_statusbar_mask_0.png"),
+    ("en_US_statusbar_mask_1.png", "preview_statusbar_mask_1.png"),
 ]
 CORE_DESC_MODULES = [
     "com.android.contacts",
@@ -54,9 +55,67 @@ CORE_DESC_MODULES = [
     "com.miui.home",
     "com.miui.notification",
     "com.miui.securitycenter",
-    "framework-res",
     "framework-miui-res",
 ]
+SKIP_BUILD_MODULES = {"framework-res"}
+
+BEZIER_BAD_RE = re.compile(r"cubic-bezier\s*\(|khối[- ]bezier", re.IGNORECASE)
+CSS_PATH_FN_RE = re.compile(r"^\s*path\s*\(\s*[mM]", re.IGNORECASE)
+SVG_START_RE = re.compile(r"^[mMlLhHvVcCsSqQtTaAzZ]\s*[-+]?\d")
+SVG_ALLOWED_CHARS = set("0123456789.,-+ mMlLhHvVcCsSqQtTaAzZ")
+UNSAFE_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:path_data|path_string|motion_easing|interpolator|cubic_bezier|"
+    r"font_family|typeface|iconfont_path|provider_authority|file_provider|"
+    r"cdn_prefix|app_pkg_name|package_name|account_type|wave_path)(?:$|_)"
+)
+UNSAFE_SUFFIX_KEY_RE = re.compile(r"(?i)(?:_path|_behavior)$")
+JAVA_CLASS_RE = re.compile(r"^(?:com|android|androidx|miui|org|java|javax|kotlin|dalvik)\.[a-zA-Z0-9_.$]+$")
+RAW_URI_RE = re.compile(r"^(?:content|file|http|https|android-app|market|miui|theme)://", re.IGNORECASE)
+ASSET_PATH_RE = re.compile(
+    r"^[^\s]+\.(?:ttf|otf|png|jpg|jpeg|webp|svg|xml|json|so|apk|mp3|mp4|ogg|wav|glsl|frag|vert)$",
+    re.IGNORECASE,
+)
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6,8}$")
+NUM_SPEED_RE = re.compile(r"^[+-]?\d+(?:[.,]\d+)?\s*[xX%]?$")
+DATE_PAT_ALLOWED_RE = re.compile(r"^[yMdHhmsEaSkKwWzZ\-/:.,\s']+$")
+DATE_PAT_TOKEN_RE = re.compile(r"HH|hh|mm|MM|dd|yyyy")
+
+
+def _looks_like_svg_path(val: str) -> bool:
+    s = val.strip()
+    if not s or not SVG_START_RE.match(s):
+        return False
+    digit_count = sum(1 for ch in s if ch.isdigit())
+    if digit_count < 4:
+        return False
+    allowed_count = sum(1 for ch in s if ch in SVG_ALLOWED_CHARS)
+    return (allowed_count / len(s)) >= 0.80
+
+
+def is_unsafe_technical_entry(key: str, src: str, vi: str, tier: int) -> bool:
+    s = (src or "").strip()
+    v = (vi or "").strip()
+    if BEZIER_BAD_RE.search(s) or BEZIER_BAD_RE.search(v):
+        return True
+    if CSS_PATH_FN_RE.match(s):
+        return True
+    if _looks_like_svg_path(s) or _looks_like_svg_path(v):
+        return True
+    if UNSAFE_KEY_RE.search(key):
+        return True
+    if UNSAFE_SUFFIX_KEY_RE.search(key) and s and (" " not in s or _looks_like_svg_path(s) or JAVA_CLASS_RE.match(s)):
+        return True
+    if JAVA_CLASS_RE.match(s):
+        return True
+    if RAW_URI_RE.match(s):
+        return True
+    if ASSET_PATH_RE.match(s):
+        return True
+    if HEX_COLOR_RE.match(s) or NUM_SPEED_RE.match(s):
+        return True
+    if tier in (3, 4) and s and DATE_PAT_ALLOWED_RE.match(s) and DATE_PAT_TOKEN_RE.search(s):
+        return True
+    return False
 WATERFALL_ARRAY_MODULES = {
     "com.android.systemui",
     "com.milink.service",
@@ -1327,24 +1386,18 @@ def cmd_build() -> int:
     if OUTPUT_THEME_DIR.exists():
         shutil.rmtree(OUTPUT_THEME_DIR)
     (OUTPUT_THEME_DIR / "preview").mkdir(parents=True, exist_ok=True)
-    (OUTPUT_THEME_DIR / "fonts").mkdir(parents=True, exist_ok=True)
     (OUTPUT_THEME_DIR / "rights").mkdir(parents=True, exist_ok=True)
-    (OUTPUT_THEME_DIR / "wallpaper").mkdir(parents=True, exist_ok=True)
 
-    # Pull stock HyperOS previews
     outer_files: dict[str, int] = {"description.xml": 8}
-    for fname in STOCK_PREVIEWS:
-        remote = f"/system/media/theme/.data/preview/default/{fname}"
-        dst = OUTPUT_THEME_DIR / "preview" / fname
+    for src_name, dst_name in STOCK_PREVIEWS:
+        remote = f"/product/media/theme/.data/preview/default/{src_name}"
+        dst = OUTPUT_THEME_DIR / "preview" / dst_name
         res = subprocess.run([adb, "-s", DEVICE_SERIAL, "pull", remote, str(dst)], capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"Failed to pull stock preview {remote}: {res.stderr}")
-        outer_files[f"preview/{fname}"] = 8
+        outer_files[f"preview/{dst_name}"] = 8
 
-    # Reuse Vietnamese-capable Roboto font (74/74 diacritics) and matching rights
-    shutil.copy2(WATERFALL_EXTRACTED / "fonts" / "Roboto-Regular.ttf", OUTPUT_THEME_DIR / "fonts" / "Roboto-Regular.ttf")
     shutil.copy2(WATERFALL_EXTRACTED / "rights" / "MILanProVF.mra", OUTPUT_THEME_DIR / "rights" / "MILanProVF.mra")
-    outer_files["fonts/Roboto-Regular.ttf"] = 8
     outer_files["rights/MILanProVF.mra"] = 8
 
     manifest_inner: dict[str, dict] = {}
@@ -1352,38 +1405,79 @@ def cmd_build() -> int:
     total_strings = 0
     total_arrays = 0
     dropped_bad = 0
+    dropped_unsafe = 0
 
     for mod, mod_data in sorted(catalog["modules"].items()):
+        if mod in SKIP_BUILD_MODULES:
+            continue
         out_strings: dict[str, str] = {}
         out_arrays: dict[str, list[str]] = {}
 
-        for key, info in mod_data["strings"].items():
-            tier = info["tier"]
-            vi: str | None = None
-            src_ref = info.get("src", "")
-            if tier in (1, 2, 3):
-                vi = info["vi"]
-            elif tier == 4:
-                vi = cache.get(_cache_key(info["sl"], info["src"]))
+        if mod == "framework-miui-res":
+            fw_items = sorted(
+                mod_data["strings"].items(),
+                key=lambda kv: (0 if kv[1]["tier"] == 2 else 1, kv[0]),
+            )
+            for key, info in fw_items:
+                tier = info["tier"]
+                if tier != 2 and len(out_strings) >= 600:
+                    continue
+                vi: str | None = None
+                src_ref = info.get("src", "")
+                if tier in (1, 2, 3):
+                    vi = info["vi"]
+                elif tier == 4:
+                    vi = cache.get(_cache_key(info["sl"], info["src"]))
+                if vi is None:
+                    dropped_bad += 1
+                    continue
+                vi = clean_xml_text(vi)
+                if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
+                    dropped_bad += 1
+                    continue
+                if src_ref and not fmt_matches(src_ref, vi):
+                    dropped_bad += 1
+                    continue
+                if is_unsafe_technical_entry(key, src_ref, vi, tier):
+                    dropped_unsafe += 1
+                    continue
+                out_strings[key] = vi
+                used_stats[f"tier{tier}"] += 1
+        else:
+            for key, info in mod_data["strings"].items():
+                tier = info["tier"]
+                vi = None
+                src_ref = info.get("src", "")
+                if tier in (1, 2, 3):
+                    vi = info["vi"]
+                elif tier == 4:
+                    vi = cache.get(_cache_key(info["sl"], info["src"]))
 
-            if vi is None:
-                dropped_bad += 1
-                continue
-            vi = clean_xml_text(vi)
-            if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
-                dropped_bad += 1
-                continue
-            if src_ref and not fmt_matches(src_ref, vi):
-                dropped_bad += 1
-                continue
-            out_strings[key] = vi
-            used_stats[f"tier{tier}"] += 1
+                if vi is None:
+                    dropped_bad += 1
+                    continue
+                vi = clean_xml_text(vi)
+                if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
+                    dropped_bad += 1
+                    continue
+                if src_ref and not fmt_matches(src_ref, vi):
+                    dropped_bad += 1
+                    continue
+                if is_unsafe_technical_entry(key, src_ref, vi, tier):
+                    dropped_unsafe += 1
+                    continue
+                out_strings[key] = vi
+                used_stats[f"tier{tier}"] += 1
 
         for name, arr_info in mod_data.get("arrays", {}).items():
             tier = arr_info["tier"]
             if tier in (1, 2):
                 items = [clean_xml_text(x) for x in arr_info["vi"]]
-                if items and all(not CJK_RE.search(x) and not LEAK_RE.search(x) for x in items):
+                if (
+                    items
+                    and all(not CJK_RE.search(x) and not LEAK_RE.search(x) for x in items)
+                    and all(not is_unsafe_technical_entry(name, x, x, tier) for x in items)
+                ):
                     out_arrays[name] = items
                     used_stats[f"arr_tier{tier}"] += 1
             elif tier == 4:
@@ -1396,7 +1490,12 @@ def cmd_build() -> int:
                         ok = False
                         break
                     val = clean_xml_text(val)
-                    if CJK_RE.search(val) or LEAK_RE.search(val) or not fmt_matches(it["src"], val):
+                    if (
+                        CJK_RE.search(val)
+                        or LEAK_RE.search(val)
+                        or not fmt_matches(it["src"], val)
+                        or is_unsafe_technical_entry(name, it["src"], val, it_tier)
+                    ):
                         ok = False
                         break
                     resolved_items.append(val)
@@ -1430,11 +1529,11 @@ def cmd_build() -> int:
         "\t<uiVersion>17</uiVersion>\n"
         "\t<author>Stock VH</author>\n"
         "\t<designer>Stock VH</designer>\n"
-        "\t<title>HyperOS Stock Việt Hoá Full</title>\n"
-        "\t<description>Giao diện gốc HyperOS Việt hoá toàn bộ chuỗi từ APK hệ thống.</description>\n"
+        "\t<title>HyperOS Mặc Định Việt Hoá</title>\n"
+        "\t<description>Giữ nguyên giao diện mặc định Xiaomi, Việt hoá toàn bộ chuỗi hệ thống.</description>\n"
         "\t<resourceType>theme</resourceType>\n"
         f"\t<moduleVersion>{mod_ver_str}</moduleVersion>\n"
-        "\t<miuiAdapterVersion>3.2</miuiAdapterVersion>\n"
+        "\t<miuiAdapterVersion>4.0</miuiAdapterVersion>\n"
         "\t<fontWeight>250,300,350,405,440,500,580,640,730,800</fontWeight>\n"
         "</MIUI-Theme>\n"
     )
@@ -1442,7 +1541,7 @@ def cmd_build() -> int:
 
     manifest = {
         "source_mtz": OUTPUT_MTZ.name,
-        "outer_dirs": ["fonts/", "preview/", "rights/", "wallpaper/"],
+        "outer_dirs": ["preview/", "rights/"],
         "outer_files": outer_files,
         "inner_modules": manifest_inner,
     }
@@ -1463,7 +1562,7 @@ def cmd_build() -> int:
     print(f"Modules written: {len(manifest_inner)}")
     print(f"Total <string>: {total_strings}")
     print(f"Total <string-array>: {total_arrays}")
-    print(f"Dropped/omitted (failed safety checks): {dropped_bad}")
+    print(f"Dropped/omitted (failed safety checks): {dropped_bad} | unsafe technical dropped: {dropped_unsafe}")
     print(
         f"String sources: Tier1(native)={used_stats['tier1']}, "
         f"Tier2(Waterfall)={used_stats['tier2']}, "
