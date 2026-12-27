@@ -1,0 +1,23 @@
+# Generated theme archives & local dumps
+original/
+extracted/
+stock_full_vh/
+build/
+*.apk
+*.mtz
+*.mrc
+*.mra
+
+# Signing keys & secrets
+*.jks
+*.keystore
+*.p12
+.env
+
+# Rust & Android build outputs / fetched jars
+HyperOSVietHoaApp/target/
+HyperOSVietHoaApp/android/libs/*.jar
+
+# Python caches
+__pycache__/
+*.pyc
