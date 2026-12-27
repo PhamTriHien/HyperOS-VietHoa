@@ -4,7 +4,10 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -34,11 +37,13 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
-import rikka.shizuku.Shizuku;
 
 public final class MainActivity extends Activity {
     private static final String ASSET_MTZ_NAME = "HyperOS_Stock_Full_VH.mtz";
+    private static final String APP_PREFS = "hypervh_app_prefs";
+    private static final String KEY_ASSET_VERSION_CODE = "mtz_asset_version_code";
     private static final int REQ_STORAGE_LEGACY = 2001;
+    private static final int REQ_POST_NOTIFICATIONS = 2002;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
@@ -50,11 +55,9 @@ public final class MainActivity extends Activity {
     private boolean themeReady = false;
     private boolean busy = false;
     private boolean updating = false;
-    private boolean downloadingShizuku = false;
     private String lastInstalledThemeId = "";
     private AppUpdater.UpdateInfo pendingUpdate;
-    private File downloadedUpdateApk;
-    private File downloadedShizukuApk;
+    private AppUpdater.DownloadedUpdate downloadedUpdate;
 
     private LinearLayout updateCard;
     private TextView updateTitleView;
@@ -66,10 +69,9 @@ public final class MainActivity extends Activity {
     private TextView themeMetaView;
     private TextView statusPillView;
     private TextView statusHintView;
-    private ProgressBar shizukuProgressBar;
     private TextView resultView;
     private ProgressBar progressBar;
-    private Button shizukuActionBtn;
+    private Button connActionBtn;
     private Button installBtn;
     private Button saveMtzBtn;
     private Button openThemeBtn;
@@ -89,21 +91,8 @@ public final class MainActivity extends Activity {
     private int colorErrBg;
     private int colorErrText;
 
-    private final Shizuku.OnBinderReceivedListener binderReceivedListener =
-        () -> runOnUiThread(this::refreshConnectionStatus);
-    private final Shizuku.OnBinderDeadListener binderDeadListener =
-        () -> runOnUiThread(this::refreshConnectionStatus);
-    private final Shizuku.OnRequestPermissionResultListener permissionResultListener =
-        (requestCode, grantResult) -> runOnUiThread(() -> {
-            refreshConnectionStatus();
-            if (requestCode == ShizukuBridge.REQUEST_CODE) {
-                if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                    showMessage("Đã cấp quyền Shizuku. Bạn có thể nhấn Cài đặt ngay.", false);
-                } else {
-                    showMessage("Quyền Shizuku chưa được cấp.", true);
-                }
-            }
-        });
+    private final LocalAdbManager.Listener localAdbListener =
+        state -> runOnUiThread(this::refreshConnectionStatus);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -117,9 +106,7 @@ public final class MainActivity extends Activity {
 
         setContentView(buildContentView());
 
-        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener);
-        Shizuku.addBinderDeadListener(binderDeadListener);
-        Shizuku.addRequestPermissionResultListener(permissionResultListener);
+        LocalAdbManager.getInstance().start(this, localAdbListener);
 
         refreshConnectionStatus();
         prepareBundledAsset();
@@ -129,15 +116,14 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        LocalAdbManager.getInstance().probeAsync(this);
         refreshConnectionStatus();
     }
 
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
-        Shizuku.removeBinderReceivedListener(binderReceivedListener);
-        Shizuku.removeBinderDeadListener(binderDeadListener);
-        Shizuku.removeRequestPermissionResultListener(permissionResultListener);
+        LocalAdbManager.getInstance().stop();
         executor.shutdownNow();
         updateExecutor.shutdownNow();
         super.onDestroy();
@@ -212,9 +198,9 @@ public final class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
-        String deviceLine = Build.MANUFACTURER + " " + Build.MODEL
-            + "  •  Android " + Build.VERSION.RELEASE
-            + "  •  " + Locale.getDefault().toLanguageTag();
+        String deviceLine = "Tác giả: @phamtrihien  •  "
+            + Build.MANUFACTURER + " " + Build.MODEL
+            + "  •  Android " + Build.VERSION.RELEASE;
         TextView sub = new TextView(this);
         sub.setText(deviceLine);
         sub.setTextColor(colorMuted);
@@ -306,11 +292,11 @@ public final class MainActivity extends Activity {
         View spacer = new View(this);
         pillRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        shizukuActionBtn = createOutlineButton("Cấp quyền");
-        shizukuActionBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
-        shizukuActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        shizukuActionBtn.setOnClickListener(v -> onShizukuActionClicked());
-        pillRow.addView(shizukuActionBtn);
+        connActionBtn = createOutlineButton("Ghép nối");
+        connActionBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        connActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        connActionBtn.setOnClickListener(v -> onConnectionActionClicked());
+        pillRow.addView(connActionBtn);
 
         statusHintView = new TextView(this);
         statusHintView.setTextColor(colorMuted);
@@ -318,13 +304,6 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams shLp = matchWrap();
         shLp.topMargin = dp(8);
         connCard.addView(statusHintView, shLp);
-
-        shizukuProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        shizukuProgressBar.setMax(100);
-        shizukuProgressBar.setVisibility(View.GONE);
-        LinearLayout.LayoutParams spbLp = matchWrap();
-        spbLp.topMargin = dp(8);
-        connCard.addView(shizukuProgressBar, spbLp);
 
         root.addView(connCard, cardParams());
 
@@ -390,9 +369,9 @@ public final class MainActivity extends Activity {
         LinearLayout guideCard = createCard();
         guideCard.addView(sectionLabel("Cách áp dụng nhanh"));
         String[] steps = {
-            "1. Nếu chưa có Shizuku-Next, nhấn Tải & Cài Shizuku-Next rồi khởi động.",
-            "2. Nhấn Cấp quyền, sau đó nhấn Cài đặt & Áp dụng Việt hoá.",
-            "3. Ứng dụng tự giữ nguyên hình nền, biểu tượng mặc định Xiaomi và áp dụng Tiếng Việt."
+            "1. Bật Tùy chọn nhà phát triển → Gỡ lỗi không dây (hoặc Gỡ lỗi USB) rồi nhấn Ghép nối 1 lần duy nhất.",
+            "2. Nhấn Cài đặt & Áp dụng Việt hoá — giữ nguyên hình nền, biểu tượng và phông chữ mặc định Xiaomi.",
+            "3. Sau khi áp dụng xong, bạn có thể tắt Gỡ lỗi USB / Gỡ lỗi không dây khi dùng ứng dụng ngân hàng."
         };
         for (String s : steps) {
             TextView tv = new TextView(this);
@@ -408,7 +387,7 @@ public final class MainActivity extends Activity {
         gcLp.topMargin = dp(16);
         root.addView(guideCard, gcLp);
 
-        // Compact footer with version & manual update check
+        // Compact footer with version, author & manual update check
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
@@ -417,7 +396,7 @@ public final class MainActivity extends Activity {
         root.addView(footer, fLp);
 
         TextView verText = new TextView(this);
-        verText.setText("Phiên bản " + AppUpdater.getCurrentVersion(this));
+        verText.setText("Phiên bản " + AppUpdater.getCurrentVersion(this) + "  •  @phamtrihien");
         verText.setTextColor(colorMuted);
         verText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         footer.addView(verText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -503,6 +482,31 @@ public final class MainActivity extends Activity {
         return b;
     }
 
+    private long currentVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return pi.getLongVersionCode();
+            }
+            return legacyVersionCode(pi);
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private long legacyVersionCode(PackageInfo pi) {
+        return pi.versionCode;
+    }
+
+    private long getBundledAssetLength() {
+        try (AssetFileDescriptor afd = getAssets().openFd(ASSET_MTZ_NAME)) {
+            return afd.getLength();
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
     private void prepareBundledAsset() {
         executor.execute(() -> {
             try {
@@ -510,27 +514,40 @@ public final class MainActivity extends Activity {
                 if (parent != null && !parent.exists() && !parent.mkdirs()) {
                     throw new IllegalStateException("Không tạo được thư mục dữ liệu");
                 }
-                long expectedSize;
-                try (InputStream assetIn = getAssets().open(ASSET_MTZ_NAME);
-                     OutputStream out = new FileOutputStream(bundledMtzFile)) {
-                    byte[] buf = new byte[65536];
-                    long total = 0;
-                    int n;
-                    while ((n = assetIn.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        total += n;
+                SharedPreferences prefs = getSharedPreferences(APP_PREFS, MODE_PRIVATE);
+                long verCode = currentVersionCode();
+                long storedVer = prefs.getLong(KEY_ASSET_VERSION_CODE, -1L);
+                long assetLen = getBundledAssetLength();
+                boolean canReuse = bundledMtzFile.isFile()
+                    && bundledMtzFile.length() > 0
+                    && storedVer == verCode
+                    && (assetLen < 0 || bundledMtzFile.length() == assetLen);
+
+                if (!canReuse) {
+                    long expectedSize;
+                    try (InputStream assetIn = getAssets().open(ASSET_MTZ_NAME);
+                         OutputStream out = new FileOutputStream(bundledMtzFile)) {
+                        byte[] buf = new byte[65536];
+                        long total = 0;
+                        int n;
+                        while ((n = assetIn.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            total += n;
+                        }
+                        expectedSize = total;
                     }
-                    expectedSize = total;
+                    if (bundledMtzFile.length() != expectedSize) {
+                        throw new IllegalStateException("Dữ liệu gói giao diện không khớp kích thước");
+                    }
+                    prefs.edit().putLong(KEY_ASSET_VERSION_CODE, verCode).apply();
                 }
-                if (bundledMtzFile.length() != expectedSize) {
-                    throw new IllegalStateException("Dữ liệu gói giao diện không khớp kích thước");
-                }
+
                 String json = NativeThemeEngine.nativeInspectMtz(bundledMtzFile.getAbsolutePath());
                 JSONObject obj = new JSONObject(json);
                 if (!obj.optBoolean("ok", false)) {
                     throw new IllegalStateException(obj.optString("error", "Gói giao diện không hợp lệ"));
                 }
-                String title = obj.optString("title", "HyperOS Stock Việt Hoá Full");
+                String title = obj.optString("title", "HyperOS Mặc Định Việt Hoá");
                 String version = obj.optString("version", "1.0");
                 String uiVersion = obj.optString("ui_version", "17");
                 int modules = obj.optInt("module_count", 0);
@@ -573,10 +590,10 @@ public final class MainActivity extends Activity {
                     checkUpdateBtn.setEnabled(true);
                     if (info.hasUpdate) {
                         pendingUpdate = info;
-                        downloadedUpdateApk = null;
+                        downloadedUpdate = null;
                         updateTitleView.setText("Có bản cập nhật mới " + info.latestTag);
                         String noteText = info.notes.isEmpty()
-                            ? "Nhấn nút bên dưới để tải và cài đặt bản mới."
+                            ? "Nhấn nút bên dưới để tải bản mới về thư mục Download."
                             : info.notes.length() > 160
                                 ? info.notes.substring(0, 160) + "..."
                                 : info.notes;
@@ -608,8 +625,14 @@ public final class MainActivity extends Activity {
         if (updating || pendingUpdate == null) {
             return;
         }
-        if (downloadedUpdateApk != null && downloadedUpdateApk.isFile()) {
-            launchUpdateInstaller(downloadedUpdateApk);
+        if (downloadedUpdate != null) {
+            AppUpdater.openDownloadsOrRelease(this, downloadedUpdate.releaseUrl);
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+            && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            AppUpdater.openDownloadsOrRelease(this, pendingUpdate.releaseUrl);
             return;
         }
         updating = true;
@@ -620,7 +643,7 @@ public final class MainActivity extends Activity {
         final AppUpdater.UpdateInfo info = pendingUpdate;
         updateExecutor.execute(() -> {
             try {
-                File apk = AppUpdater.downloadAndVerify(
+                AppUpdater.DownloadedUpdate dl = AppUpdater.downloadAndVerifyToDownloads(
                     MainActivity.this,
                     info,
                     (percent, label) -> runOnUiThread(() -> {
@@ -630,11 +653,15 @@ public final class MainActivity extends Activity {
                 );
                 runOnUiThread(() -> {
                     updating = false;
-                    downloadedUpdateApk = apk;
+                    downloadedUpdate = dl;
                     updateActionBtn.setEnabled(true);
-                    updateActionBtn.setText("Cài đặt bản " + info.latestTag);
+                    updateActionBtn.setText("Mở thư mục Tải xuống");
                     updateProgressBar.setVisibility(View.GONE);
-                    launchUpdateInstaller(apk);
+                    showMessage(
+                        "Đã tải & xác minh " + dl.displayPath + ". Nhấn tệp trong Tải xuống để cài đặt.",
+                        false
+                    );
+                    AppUpdater.openDownloadsOrRelease(MainActivity.this, dl.releaseUrl);
                 });
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : "Tải bản cập nhật thất bại.";
@@ -650,71 +677,44 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void launchUpdateInstaller(File apk) {
-        try {
-            boolean started = AppUpdater.installApk(this, apk);
-            if (!started) {
-                showMessage("Hãy bật \"Cho phép từ nguồn này\" rồi quay lại nhấn Cài đặt bản mới.", true);
-            }
-        } catch (Throwable t) {
-            showMessage("Không mở được trình cài đặt: " + (t.getMessage() != null ? t.getMessage() : ""), true);
-        }
-    }
-
     private void refreshConnectionStatus() {
-        ShizukuBridge.Status st = ShizukuBridge.getStatus(this);
+        ThemeBridge.Status st = ThemeBridge.getStatus();
         switch (st) {
-            case READY_SHIZUKU:
-                statusPillView.setText("Sẵn sàng qua Shizuku");
+            case READY_ADB_TLS:
+                statusPillView.setText("Đã kết nối Gỡ lỗi không dây");
                 statusPillView.setTextColor(colorOkText);
                 statusPillView.setBackground(roundedBox(colorOkBg, 0, 0, 10));
-                statusHintView.setText("Đã kết nối. Nhấn nút bên dưới để nạp và tự động áp dụng.");
-                shizukuActionBtn.setVisibility(View.GONE);
-                shizukuProgressBar.setVisibility(View.GONE);
+                statusHintView.setText("Sẵn sàng nạp và áp dụng Việt hoá.");
+                connActionBtn.setVisibility(View.GONE);
                 break;
-            case READY_ROOT:
-                statusPillView.setText("Sẵn sàng qua Root");
+            case READY_ADB_TCP:
+                statusPillView.setText("Đã kết nối Gỡ lỗi USB");
                 statusPillView.setTextColor(colorOkText);
                 statusPillView.setBackground(roundedBox(colorOkBg, 0, 0, 10));
-                statusHintView.setText("Thiết bị có quyền Root. Có thể nạp và tự động áp dụng.");
-                shizukuActionBtn.setVisibility(View.GONE);
-                shizukuProgressBar.setVisibility(View.GONE);
+                statusHintView.setText("Sẵn sàng nạp và áp dụng Việt hoá.");
+                connActionBtn.setVisibility(View.GONE);
                 break;
-            case NEEDS_PERMISSION:
-                statusPillView.setText("Chưa cấp quyền Shizuku");
+            case ADB_NEEDS_USB_AUTH:
+                statusPillView.setText("Chờ xác nhận Gỡ lỗi USB");
                 statusPillView.setTextColor(colorWarnText);
                 statusPillView.setBackground(roundedBox(colorWarnBg, 0, 0, 10));
-                statusHintView.setText("Nhấn Cấp quyền để ứng dụng tự nạp và áp dụng Việt hoá.");
-                styleActionButtonAccent(shizukuActionBtn, "Cấp quyền");
-                shizukuActionBtn.setEnabled(true);
-                shizukuActionBtn.setVisibility(View.VISIBLE);
-                shizukuProgressBar.setVisibility(View.GONE);
+                statusHintView.setText("Nhấn Cho phép kết nối rồi chọn \"Luôn cho phép\" trên hộp thoại hệ thống.");
+                styleActionButtonAccent(connActionBtn, "Cho phép kết nối");
+                connActionBtn.setEnabled(true);
+                connActionBtn.setVisibility(View.VISIBLE);
                 break;
-            case NOT_RUNNING:
-                statusPillView.setText("Shizuku chưa chạy");
-                statusPillView.setTextColor(colorWarnText);
-                statusPillView.setBackground(roundedBox(colorWarnBg, 0, 0, 10));
-                statusHintView.setText("Mở Shizuku-Next, bật Gỡ lỗi không dây và nhấn Khởi động, sau đó quay lại đây.");
-                styleActionButtonOutline(shizukuActionBtn, "Mở Shizuku");
-                shizukuActionBtn.setEnabled(true);
-                shizukuActionBtn.setVisibility(View.VISIBLE);
-                shizukuProgressBar.setVisibility(View.GONE);
-                break;
-            case NOT_INSTALLED:
+            case ADB_NEEDS_PAIRING:
+            case DISCONNECTED:
             default:
-                statusPillView.setText("Chưa cài Shizuku");
+                statusPillView.setText("Chưa kết nối Gỡ lỗi");
                 statusPillView.setTextColor(colorErrText);
                 statusPillView.setBackground(roundedBox(colorErrBg, 0, 0, 10));
-                if (!downloadingShizuku) {
-                    statusHintView.setText("Cài Shizuku-Next để ứng dụng tự nạp và áp dụng Việt hoá trong 1 chạm.");
-                    String label = (downloadedShizukuApk != null && downloadedShizukuApk.isFile())
-                        ? "Cài Shizuku-Next"
-                        : "Tải & Cài Shizuku-Next";
-                    styleActionButtonAccent(shizukuActionBtn, label);
-                    shizukuActionBtn.setEnabled(true);
-                    shizukuProgressBar.setVisibility(View.GONE);
-                }
-                shizukuActionBtn.setVisibility(View.VISIBLE);
+                statusHintView.setText(
+                    "Bật Gỡ lỗi không dây (hoặc Gỡ lỗi USB) trong Tùy chọn nhà phát triển rồi ghép nối 1 lần duy nhất."
+                );
+                styleActionButtonAccent(connActionBtn, "Ghép nối không dây");
+                connActionBtn.setEnabled(true);
+                connActionBtn.setVisibility(View.VISIBLE);
                 break;
         }
         updateInstallButtonState();
@@ -724,12 +724,6 @@ public final class MainActivity extends Activity {
         btn.setText(label);
         btn.setTextColor(Color.WHITE);
         btn.setBackground(roundedBox(colorAccent, 0, 0, 10));
-    }
-
-    private void styleActionButtonOutline(Button btn, String label) {
-        btn.setText(label);
-        btn.setTextColor(colorText);
-        btn.setBackground(roundedBox(colorCard, colorBorder, 1, 12));
     }
 
     private void updateInstallButtonState() {
@@ -753,96 +747,59 @@ public final class MainActivity extends Activity {
         resultView.setBackground(roundedBox(error ? colorErrBg : colorOkBg, 0, 0, 12));
     }
 
-    private void onShizukuActionClicked() {
-        ShizukuBridge.Status st = ShizukuBridge.getStatus(this);
-        if (st == ShizukuBridge.Status.NEEDS_PERMISSION) {
-            Shizuku.requestPermission(ShizukuBridge.REQUEST_CODE);
-        } else if (st == ShizukuBridge.Status.NOT_RUNNING) {
-            if (!ShizukuBridge.openShizuku(this)) {
-                showMessage("Không mở được Shizuku-Next.", true);
-            }
-        } else if (st == ShizukuBridge.Status.NOT_INSTALLED) {
-            startShizukuInstallFlow();
+    private void onConnectionActionClicked() {
+        ThemeBridge.Status st = ThemeBridge.getStatus();
+        if (st == ThemeBridge.Status.ADB_NEEDS_USB_AUTH) {
+            requestUsbDebuggingAuth();
+        } else {
+            startWirelessPairingFlow();
         }
     }
 
-    private void startShizukuInstallFlow() {
-        if (downloadingShizuku) {
-            return;
-        }
-        if (downloadedShizukuApk != null && downloadedShizukuApk.isFile()) {
-            launchShizukuInstaller(downloadedShizukuApk);
-            return;
-        }
-        downloadingShizuku = true;
-        shizukuActionBtn.setEnabled(false);
-        shizukuActionBtn.setText("Đang tải...");
-        shizukuProgressBar.setProgress(0);
-        shizukuProgressBar.setVisibility(View.VISIBLE);
-        statusHintView.setText("Đang tìm bản Shizuku-Next mới nhất...");
+    private void requestUsbDebuggingAuth() {
+        connActionBtn.setEnabled(false);
+        showMessage("Hãy chọn \"Luôn cho phép\" rồi nhấn Cho phép trên hộp thoại Gỡ lỗi USB...", false);
+        LocalAdbManager.getInstance().requestUsbAuth(this, (authorized, message) -> runOnUiThread(() -> {
+            connActionBtn.setEnabled(true);
+            refreshConnectionStatus();
+            showMessage(message, !authorized);
+        }));
+    }
 
-        updateExecutor.execute(() -> {
-            try {
-                ShizukuInstaller.ReleaseInfo info = ShizukuInstaller.fetchLatestRelease(MainActivity.this);
-                File apk = ShizukuInstaller.downloadAndVerify(
-                    MainActivity.this,
-                    info,
-                    (percent, label) -> runOnUiThread(() -> {
-                        shizukuProgressBar.setProgress(percent);
-                        statusHintView.setText(label);
-                    })
+    private void startWirelessPairingFlow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_POST_NOTIFICATIONS
                 );
-                runOnUiThread(() -> {
-                    downloadingShizuku = false;
-                    downloadedShizukuApk = apk;
-                    shizukuProgressBar.setVisibility(View.GONE);
-                    refreshConnectionStatus();
-                    launchShizukuInstaller(apk);
-                });
-            } catch (Throwable t) {
-                String msg = t.getMessage() != null ? t.getMessage() : "Tải Shizuku-Next thất bại.";
-                runOnUiThread(() -> {
-                    downloadingShizuku = false;
-                    shizukuProgressBar.setVisibility(View.GONE);
-                    statusHintView.setText(msg);
-                    styleActionButtonAccent(shizukuActionBtn, "Thử tải lại");
-                    shizukuActionBtn.setEnabled(true);
-                    showMessage(msg, true);
-                });
+                return;
             }
-        });
+        }
+        launchPairingServiceAndSettings();
     }
 
-    private void launchShizukuInstaller(File apk) {
-        try {
-            boolean started = AppUpdater.installApk(this, apk);
-            if (!started) {
-                showMessage("Hãy bật \"Cho phép từ nguồn này\" rồi quay lại nhấn Cài Shizuku-Next.", true);
-            } else {
-                showMessage("Đang mở trình cài đặt Shizuku-Next. Cài xong hãy mở Shizuku-Next để khởi động.", false);
-            }
-        } catch (Throwable t) {
-            showMessage("Không mở được trình cài đặt Shizuku-Next: " + (t.getMessage() != null ? t.getMessage() : ""), true);
-        }
+    private void launchPairingServiceAndSettings() {
+        AdbPairingService.start(this);
+        showMessage(
+            "Đã bật tìm mã ghép nối. Mở Gỡ lỗi không dây → Ghép nối bằng mã ghép nối, rồi nhập mã 6 số trên thông báo.",
+            false
+        );
+        ThemeBridge.openDeveloperOptions(this);
     }
 
     private void onInstallClicked() {
         if (!themeReady || busy) {
             return;
         }
-        ShizukuBridge.Status st = ShizukuBridge.getStatus(this);
-        if (st == ShizukuBridge.Status.NOT_INSTALLED) {
-            showMessage("Máy chưa có Shizuku-Next. Đang tải về để cài đặt tự động...", false);
-            startShizukuInstallFlow();
+        ThemeBridge.Status st = ThemeBridge.getStatus();
+        if (st == ThemeBridge.Status.ADB_NEEDS_USB_AUTH) {
+            requestUsbDebuggingAuth();
             return;
         }
-        if (st == ShizukuBridge.Status.NOT_RUNNING) {
-            showMessage("Hãy bật Shizuku-Next và nhấn Khởi động trước, sau đó quay lại đây.", true);
-            ShizukuBridge.openShizuku(this);
-            return;
-        }
-        if (st == ShizukuBridge.Status.NEEDS_PERMISSION) {
-            Shizuku.requestPermission(ShizukuBridge.REQUEST_CODE);
+        if (!ThemeBridge.isReadyStatus(st)) {
+            startWirelessPairingFlow();
             return;
         }
 
@@ -854,9 +811,13 @@ public final class MainActivity extends Activity {
                     && !NativeThemeEngine.nativeVerifySha256(bundledMtzFile.getAbsolutePath(), expectedSha256)) {
                     throw new IllegalStateException("Gói giao diện bị lỗi toàn vẹn.");
                 }
+                ThemeBridge.DeviceThemeProfile profile =
+                    ThemeBridge.detectDeviceThemeProfile(MainActivity.this);
                 String prepJson = NativeThemeEngine.nativePrepareThemeData(
                     bundledMtzFile.getAbsolutePath(),
-                    stagingDir.getAbsolutePath()
+                    stagingDir.getAbsolutePath(),
+                    profile.platform,
+                    profile.adapterVersion
                 );
                 JSONObject prep = new JSONObject(prepJson);
                 if (!prep.optBoolean("ok", false)) {
@@ -871,7 +832,7 @@ public final class MainActivity extends Activity {
                     dataPath,
                     bundledMtzFile.getAbsolutePath()
                 );
-                ShizukuBridge.ExecResult res = ShizukuBridge.execPrivileged(script);
+                ThemeBridge.ExecResult res = ThemeBridge.execPrivileged(MainActivity.this, script);
                 if (res.exitCode != 0 || !res.stdout.contains("INSTALL_OK")) {
                     String detail = (res.stderr + "\n" + res.stdout).trim();
                     throw new IllegalStateException(
@@ -879,41 +840,31 @@ public final class MainActivity extends Activity {
                     );
                 }
 
-                ShizukuBridge.ExecResult locRes = ShizukuBridge.setVietnameseLocale();
+                ThemeBridge.ExecResult locRes = ThemeBridge.setVietnameseLocale(MainActivity.this);
                 String locNote = locRes.exitCode == 0
                     ? "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN)."
                     : "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
-
-                String guardTmp = "";
-                try {
-                    ShizukuBridge.ExecResult guardRes = ShizukuBridge.enableThemeGuard(MainActivity.this);
-                    if (guardRes.exitCode == 0 && guardRes.stdout.contains("ThemeGuardService")) {
-                        guardTmp = "\nĐã bật chế độ giữ giao diện ổn định.";
-                    }
-                } catch (Throwable ignored) {
-                }
-                final String guardNote = guardTmp;
 
                 runOnUiThread(() -> {
                     lastInstalledThemeId = themeId;
                     setBusy(false);
                     boolean autoStarted = false;
                     try {
-                        autoStarted = ShizukuBridge.autoApplyTheme(MainActivity.this, themeId);
+                        autoStarted = ThemeBridge.autoApplyTheme(MainActivity.this, themeId);
                     } catch (Throwable ignored) {
                     }
                     String okMsg;
                     if (autoStarted) {
                         okMsg = String.format(
                             Locale.US,
-                            "Đã nạp \"%s\" (%d thành phần).%s%s\nĐang tự động áp dụng giao diện Việt hoá...",
-                            title, modules, locNote, guardNote
+                            "Đã nạp \"%s\" (%d thành phần).%s\nĐang tự động áp dụng giao diện Việt hoá...",
+                            title, modules, locNote
                         );
                     } else {
                         okMsg = String.format(
                             Locale.US,
-                            "Đã nạp thành công \"%s\" (%d thành phần).%s%s\nNhấn Mở Chủ đề để áp dụng.",
-                            title, modules, locNote, guardNote
+                            "Đã nạp thành công \"%s\" (%d thành phần).%s\nNhấn Mở Chủ đề để áp dụng.",
+                            title, modules, locNote
                         );
                     }
                     showMessage(okMsg, false);
@@ -952,6 +903,12 @@ public final class MainActivity extends Activity {
             && grantResults.length > 0
             && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             saveMtzToDownloads();
+        } else if (requestCode == REQ_POST_NOTIFICATIONS) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchPairingServiceAndSettings();
+            } else {
+                showMessage("Vui lòng cấp quyền thông báo để nhập mã ghép nối 6 số.", true);
+            }
         }
     }
 
@@ -1016,8 +973,8 @@ public final class MainActivity extends Activity {
 
     private void onOpenThemeClicked() {
         boolean opened = !lastInstalledThemeId.isEmpty()
-            ? ShizukuBridge.openThemeDetail(this, lastInstalledThemeId)
-            : ShizukuBridge.openThemeManager(this, null);
+            ? ThemeBridge.openThemeDetail(this, lastInstalledThemeId)
+            : ThemeBridge.openThemeManager(this, null);
         if (!opened) {
             showMessage("Không tìm thấy ứng dụng Chủ đề trên máy.", true);
         }
@@ -1027,15 +984,15 @@ public final class MainActivity extends Activity {
         if (busy) {
             return;
         }
-        ShizukuBridge.Status st = ShizukuBridge.getStatus(this);
-        if (st != ShizukuBridge.Status.READY_SHIZUKU && st != ShizukuBridge.Status.READY_ROOT) {
-            showMessage("Cần cấp quyền Shizuku (hoặc Root) để đổi ngôn ngữ hệ thống.", true);
+        ThemeBridge.Status st = ThemeBridge.getStatus();
+        if (!ThemeBridge.isReadyStatus(st)) {
+            showMessage("Hãy kết nối Gỡ lỗi không dây hoặc Gỡ lỗi USB trước khi đổi ngôn ngữ.", true);
             return;
         }
         setBusy(true);
         executor.execute(() -> {
             try {
-                ShizukuBridge.ExecResult res = ShizukuBridge.setVietnameseLocale();
+                ThemeBridge.ExecResult res = ThemeBridge.setVietnameseLocale(MainActivity.this);
                 boolean ok = res.exitCode == 0;
                 String msg = ok
                     ? "Đã đặt ngôn ngữ sang Tiếng Việt (vi-VN). Khởi động lại máy để áp dụng đầy đủ."

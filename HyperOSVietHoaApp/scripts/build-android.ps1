@@ -46,32 +46,6 @@ function Invoke-Tool {
     }
 }
 
-function Ensure-AndroidLibs {
-    param([string]$LibsDir)
-    New-Item -ItemType Directory -Force -Path $LibsDir | Out-Null
-    $shizukuItems = @(
-        @{name = "shizuku-api"; url = "https://repo1.maven.org/maven2/dev/rikka/shizuku/api/13.1.5/api-13.1.5.aar"},
-        @{name = "shizuku-provider"; url = "https://repo1.maven.org/maven2/dev/rikka/shizuku/provider/13.1.5/provider-13.1.5.aar"},
-        @{name = "shizuku-aidl"; url = "https://repo1.maven.org/maven2/dev/rikka/shizuku/aidl/13.1.5/aidl-13.1.5.aar"},
-        @{name = "shizuku-shared"; url = "https://repo1.maven.org/maven2/dev/rikka/shizuku/shared/13.1.5/shared-13.1.5.aar"}
-    )
-    foreach ($it in $shizukuItems) {
-        $jarPath = Join-Path $LibsDir "$($it.name).jar"
-        if (-not (Test-Path $jarPath)) {
-            $tmpAar = Join-Path $env:TEMP "$($it.name)-13.1.5.aar"
-            Write-Host "Downloading $($it.name)..."
-            Invoke-WebRequest -Uri $it.url -OutFile $tmpAar -UseBasicParsing
-            python -c "import zipfile; z=zipfile.ZipFile(r'$tmpAar'); open(r'$jarPath','wb').write(z.read('classes.jar'))"
-            Remove-Item -Force $tmpAar -ErrorAction SilentlyContinue
-        }
-    }
-    $annJar = Join-Path $LibsDir "androidx-annotation.jar"
-    if (-not (Test-Path $annJar)) {
-        Write-Host "Downloading androidx.annotation 1.3.0..."
-        Invoke-WebRequest -Uri "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar" -OutFile $annJar -UseBasicParsing
-    }
-}
-
 $ProjectRoot = (Resolve-Path $ProjectRoot).Path
 $SdkRoot = Resolve-SdkRoot -Explicit $SdkRoot
 $JavaHome = Resolve-JavaHome -Explicit $JavaHome
@@ -121,9 +95,6 @@ $androidDir = Join-Path $ProjectRoot "android"
 $manifestPath = Join-Path $androidDir "AndroidManifest.xml"
 $resDir = Join-Path $androidDir "res"
 $javaDir = Join-Path $androidDir "java"
-$libsDir = Join-Path $androidDir "libs"
-
-Ensure-AndroidLibs -LibsDir $libsDir
 
 $targetDir = Join-Path $ProjectRoot "target"
 $buildDir = Join-Path $targetDir "android-build"
@@ -196,13 +167,11 @@ Invoke-Tool -FilePath $aapt2 -Arguments @(
 )
 
 Write-Host "[6/9] Compiling Java sources (--release 17 -Xlint:all -Werror)..."
-$libJars = @(Get-ChildItem -Path $libsDir -Filter "*.jar" | Sort-Object Name | ForEach-Object { $_.FullName })
-$compileCp = (@($androidJar) + $libJars) -join ";"
 $javaFiles = @(Get-ChildItem -Path $javaDir, $genDir -Recurse -Filter "*.java" | ForEach-Object { $_.FullName })
 $javacArgs = @(
     "-encoding", "UTF-8",
     "--release", "17",
-    "-classpath", $compileCp,
+    "-classpath", $androidJar,
     "-Xlint:all",
     "-Werror",
     "-d", $classesDir
@@ -213,10 +182,7 @@ $classesJar = Join-Path $buildDir "classes.jar"
 Invoke-Tool -FilePath $jarExe -Arguments @("--create", "--file", $classesJar, "-C", $classesDir, ".")
 
 Write-Host "[7/9] Building DEX via d8..."
-$dexJars = @($classesJar) + @(
-    Get-ChildItem -Path $libsDir -Filter "shizuku-*.jar" | Sort-Object Name | ForEach-Object { $_.FullName }
-)
-$d8Args = @("--release", "--min-api", "26", "--lib", $androidJar, "--output", $dexDir) + $dexJars
+$d8Args = @("--release", "--min-api", "26", "--lib", $androidJar, "--output", $dexDir, $classesJar)
 Invoke-Tool -FilePath $d8 -Arguments $d8Args
 
 Write-Host "[8/9] Packaging DEX, native libs, and MTZ asset (STORED)..."

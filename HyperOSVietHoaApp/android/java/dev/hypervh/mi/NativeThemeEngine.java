@@ -9,7 +9,12 @@ public final class NativeThemeEngine {
 
     public static native String nativeInspectMtz(String mtzPath);
 
-    public static native String nativePrepareThemeData(String mtzPath, String stagingDir);
+    public static native String nativePrepareThemeData(
+        String mtzPath,
+        String stagingDir,
+        int targetPlatform,
+        String targetAdapter
+    );
 
     public static native boolean nativeVerifySha256(String path, String expectedHex);
 
@@ -18,4 +23,10 @@ public final class NativeThemeEngine {
     public static native boolean nativeIsNewerVersion(String currentVersion, String latestTag);
 
     public static native String nativeFindExpectedSha256(String sumsText, String assetName);
+
+    public static native String nativeAdbProbe(String keyDir, String host, int port, boolean allowPrompt);
+
+    public static native String nativeAdbExec(String keyDir, String host, int port, String command);
+
+    public static native String nativeAdbPair(String keyDir, String host, int port, String pairingCode);
 }

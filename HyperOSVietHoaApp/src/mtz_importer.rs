@@ -16,6 +16,27 @@ const DEFAULT_FONT_WEIGHT: &str = "250,300,350,405,440,500,580,640,730,800";
 const SYSTEM_THEME_CONTENT_PREFIX: &str = "/system/../storage/emulated/0/Android/data/com.android.thememanager/files/MIUI/theme/.data/content/theme/";
 const LEGACY_V100_THEME_ID: &str = "c0c05659-cb18-4fe4-943f-43d61bfd6450";
 const LEGACY_V101_DRAFT_THEME_ID: &str = "7681960a-f916-482d-bed0-343abc1f8e17";
+const LEGACY_V101_THEME_ID: &str = "f3e0d7fb-10c7-4e11-bcbf-81687a8993cb";
+const LEGACY_V102_DRAFT_THEME_ID: &str = "5dc2bcf4-78ab-4cf5-a2b5-0e2a16f5fb6f";
+const LEGACY_V102_PREV_THEME_ID: &str = "5dbbe1b5-56f7-4c95-87d5-8ffcdd93f68c";
+const LEGACY_V102_PREV2_THEME_ID: &str = "76693d15-f45c-4045-b42b-0097b66fb5c7";
+const LEGACY_V102_PREV3_THEME_ID: &str = "64851db2-0078-4722-a927-699b1fff29a5";
+const LEGACY_V102_PREV4_THEME_ID: &str = "9a57e7b0-57dd-45ef-aa15-e93d4c8f7386";
+
+pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) -> (u32, String) {
+    let platform = if (12..=18).contains(&platform_override) {
+        platform_override
+    } else {
+        THEME_PLATFORM
+    };
+    let trimmed = adapter_override.trim();
+    let adapter = if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else {
+        DEFAULT_ADAPTER_VERSION.to_owned()
+    };
+    (platform, adapter)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MtzSummary {
@@ -212,7 +233,7 @@ fn read_description_meta(archive: &mut ZipArchive<File>) -> (String, String, Str
     let title = extract_xml_tag(&xml, "title").unwrap_or_else(|| "HyperOS Stock Việt Hoá Full".to_owned());
     let version = extract_xml_tag(&xml, "version").unwrap_or_else(|| "1.0".to_owned());
     let ui_version = extract_xml_tag(&xml, "uiVersion").unwrap_or_else(|| "17".to_owned());
-    let author = extract_xml_tag(&xml, "author").unwrap_or_else(|| "Stock VH".to_owned());
+    let author = extract_xml_tag(&xml, "author").unwrap_or_else(|| "@phamtrihien".to_owned());
     let description = extract_xml_tag(&xml, "description").unwrap_or_default();
     let font_weight = extract_xml_tag(&xml, "fontWeight").unwrap_or_else(|| DEFAULT_FONT_WEIGHT.to_owned());
     (title, version, ui_version, author, description, font_weight)
@@ -302,6 +323,8 @@ struct ThemeMeta<'a> {
     version: &'a str,
     title: &'a str,
     author: &'a str,
+    platform: u32,
+    adapter_version: &'a str,
 }
 
 fn build_sub_mrm(
@@ -320,7 +343,7 @@ fn build_sub_mrm(
         assembly_id: sub_id.to_owned(),
         product_id: None,
         hash: hash.to_owned(),
-        platform: THEME_PLATFORM,
+        platform: meta.platform,
         size,
         updated_time: 0,
         version: meta.version.to_owned(),
@@ -361,11 +384,17 @@ fn build_sub_mrm(
         is_back_up_version: false,
         theme_type: 0,
         is_rear_screen_need_login: false,
-        miui_adapter_version: Some(DEFAULT_ADAPTER_VERSION.to_owned()),
+        miui_adapter_version: Some(meta.adapter_version.to_owned()),
     }
 }
 
-pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<PreparedTheme, String> {
+pub fn prepare_theme_data(
+    mtz_path: &Path,
+    staging_root: &Path,
+    target_platform: u32,
+    target_adapter: &str,
+) -> Result<PreparedTheme, String> {
+    let (platform, adapter_version) = resolve_device_profile(target_platform, target_adapter);
     let (mtz_size, mtz_sha1, mtz_sha256) = file_hashes(mtz_path)?;
     let theme_id = deterministic_uuid(&format!("theme:{mtz_sha1}"));
 
@@ -391,6 +420,8 @@ pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<Prepar
         version: &version,
         title: &title,
         author: &author,
+        platform,
+        adapter_version: &adapter_version,
     };
 
     let mut sub_resources: Vec<ResourceRef> = Vec::new();
@@ -557,7 +588,7 @@ pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<Prepar
         assembly_id,
         product_id: None,
         hash: mtz_sha1.clone(),
-        platform: THEME_PLATFORM,
+        platform,
         size: mtz_size,
         updated_time: 0,
         version,
@@ -592,7 +623,7 @@ pub fn prepare_theme_data(mtz_path: &Path, staging_root: &Path) -> Result<Prepar
         is_back_up_version: false,
         theme_type: 0,
         is_rear_screen_need_login: false,
-        miui_adapter_version: Some(DEFAULT_ADAPTER_VERSION.to_owned()),
+        miui_adapter_version: Some(adapter_version),
     };
 
     let theme_mrm_json =
@@ -628,6 +659,12 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
     let src_mtz = sh_quote(staging_mtz_path);
     let old_id = LEGACY_V100_THEME_ID;
     let old_draft_id = LEGACY_V101_DRAFT_THEME_ID;
+    let old_v101_id = LEGACY_V101_THEME_ID;
+    let old_v102_draft_id = LEGACY_V102_DRAFT_THEME_ID;
+    let old_v102_prev_id = LEGACY_V102_PREV_THEME_ID;
+    let old_v102_prev2_id = LEGACY_V102_PREV2_THEME_ID;
+    let old_v102_prev3_id = LEGACY_V102_PREV3_THEME_ID;
+    let old_v102_prev4_id = LEGACY_V102_PREV4_THEME_ID;
     format!(
         "set -e\n\
          BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
@@ -638,13 +675,38 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          SRC_MTZ={src_mtz}\n\
          mkdir -p \"$DEST/meta\" \"$DEST/content\" \"$DEST/preview\" \"$DEST/rights\" \"$SNAP_DIR\"\n\
          rm -rf \"$DEST/meta/theme/{old_id}.mrm\" \"$DEST/content/theme/{old_id}.mrc\" \"$DEST/preview/theme/{old_id}\" \
-                \"$DEST/meta/theme/{old_draft_id}.mrm\" \"$DEST/content/theme/{old_draft_id}.mrc\" \"$DEST/preview/theme/{old_draft_id}\" 2>/dev/null || true\n\
+                \"$DEST/meta/theme/{old_draft_id}.mrm\" \"$DEST/content/theme/{old_draft_id}.mrc\" \"$DEST/preview/theme/{old_draft_id}\" \
+                \"$DEST/meta/theme/{old_v101_id}.mrm\" \"$DEST/content/theme/{old_v101_id}.mrc\" \"$DEST/preview/theme/{old_v101_id}\" \
+                \"$DEST/meta/theme/{old_v102_draft_id}.mrm\" \"$DEST/content/theme/{old_v102_draft_id}.mrc\" \"$DEST/preview/theme/{old_v102_draft_id}\" \
+                \"$DEST/meta/theme/{old_v102_prev_id}.mrm\" \"$DEST/content/theme/{old_v102_prev_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev_id}\" \
+                \"$DEST/meta/theme/{old_v102_prev2_id}.mrm\" \"$DEST/content/theme/{old_v102_prev2_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev2_id}\" \
+                \"$DEST/meta/theme/{old_v102_prev3_id}.mrm\" \"$DEST/content/theme/{old_v102_prev3_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev3_id}\" \
+                \"$DEST/meta/theme/{old_v102_prev4_id}.mrm\" \"$DEST/content/theme/{old_v102_prev4_id}.mrc\" \"$DEST/preview/theme/{old_v102_prev4_id}\" 2>/dev/null || true\n\
+         chmod -R a+rX \"$SRC_DATA\" 2>/dev/null || true\n\
          cp -rf \"$SRC_DATA\"/. \"$DEST\"/\n\
          cp -f \"$SRC_MTZ\" \"$SNAP\"\n\
-         find \"$DEST\" -type d -exec chmod 0775 {{}} + 2>/dev/null || true\n\
-         find \"$DEST\" -type f -exec chmod 0664 {{}} + 2>/dev/null || true\n\
          chmod 0664 \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
+         am kill-all 2>/dev/null || true\n\
+         cur=$(settings get secure enabled_accessibility_services 2>/dev/null || true)\n\
+         case \":$cur:\" in\n\
+           *:'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService':*)\n\
+             OLD_IFS=\"$IFS\"; IFS=':'; cleaned=''\n\
+             for item in $cur; do\n\
+               if [ -n \"$item\" ] && [ \"$item\" != 'dev.hypervh.mi/dev.hypervh.mi.ThemeGuardService' ]; then\n\
+                 if [ -z \"$cleaned\" ]; then cleaned=\"$item\"; else cleaned=\"$cleaned:$item\"; fi\n\
+               fi\n\
+             done\n\
+             IFS=\"$OLD_IFS\"\n\
+             if [ -z \"$cleaned\" ]; then\n\
+               settings delete secure enabled_accessibility_services 2>/dev/null || true\n\
+               settings put secure accessibility_enabled 0 2>/dev/null || true\n\
+             else\n\
+               settings put secure enabled_accessibility_services \"$cleaned\" 2>/dev/null || true\n\
+             fi\n\
+             ;;\n\
+         esac\n\
+         appops set dev.hypervh.mi ACCESS_RESTRICTED_SETTINGS default 2>/dev/null || true\n\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
          else\n\
@@ -804,7 +866,7 @@ mod tests {
         assert!(!verify_sha256(&mtz_path, "0000").expect("verify bad"));
 
         let staging = base.join("staging");
-        let prepared = prepare_theme_data(&mtz_path, &staging).expect("prepare");
+        let prepared = prepare_theme_data(&mtz_path, &staging, 0, "").expect("prepare default");
         assert_eq!(prepared.module_count, 2);
         assert!(prepared.files_written >= 8);
 
@@ -819,6 +881,26 @@ mod tests {
         assert_eq!(theme_mrm["platform"], 17);
         assert_eq!(theme_mrm["miuiAdapterVersion"], "4.0");
         assert_eq!(theme_mrm["price"], -1);
+
+        let prepared_h1 = prepare_theme_data(&mtz_path, &base.join("staging_h1"), 15, "1.0").expect("prepare h1");
+        let mrm_h1_path = Path::new(&prepared_h1.staging_data_dir)
+            .join("meta")
+            .join("theme")
+            .join(format!("{}.mrm", prepared_h1.theme_id));
+        let mrm_h1: serde_json::Value =
+            serde_json::from_slice(&fs::read(&mrm_h1_path).expect("read mrm h1")).expect("json");
+        assert_eq!(mrm_h1["platform"], 15);
+        assert_eq!(mrm_h1["miuiAdapterVersion"], "1.0");
+
+        let prepared_h2 = prepare_theme_data(&mtz_path, &base.join("staging_h2"), 16, "2.0").expect("prepare h2");
+        let mrm_h2_path = Path::new(&prepared_h2.staging_data_dir)
+            .join("meta")
+            .join("theme")
+            .join(format!("{}.mrm", prepared_h2.theme_id));
+        let mrm_h2: serde_json::Value =
+            serde_json::from_slice(&fs::read(&mrm_h2_path).expect("read mrm h2")).expect("json");
+        assert_eq!(mrm_h2["platform"], 16);
+        assert_eq!(mrm_h2["miuiAdapterVersion"], "2.0");
         assert_eq!(
             theme_mrm["contentPath"],
             format!("{SYSTEM_THEME_CONTENT_PREFIX}{}.mrc", prepared.theme_id)
@@ -838,6 +920,8 @@ mod tests {
         let script = build_install_script("/tmp/a'b", "/tmp/c.mtz");
         assert!(script.contains("'/tmp/a'\\''b'"));
         assert!(script.contains("am force-stop com.android.thememanager"));
+        assert!(script.contains("ACCESS_RESTRICTED_SETTINGS default"));
+        assert!(!script.contains("accessibility_enabled 1"));
         assert!(script.contains("INSTALL_OK"));
 
         let _ = fs::remove_dir_all(&base);

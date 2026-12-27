@@ -56,8 +56,9 @@ CORE_DESC_MODULES = [
     "com.miui.notification",
     "com.miui.securitycenter",
     "framework-miui-res",
+    "framework-res",
 ]
-SKIP_BUILD_MODULES = {"framework-res"}
+SKIP_BUILD_MODULES: set[str] = set()
 
 BEZIER_BAD_RE = re.compile(r"cubic-bezier\s*\(|khối[- ]bezier", re.IGNORECASE)
 CSS_PATH_FN_RE = re.compile(r"^\s*path\s*\(\s*[mM]", re.IGNORECASE)
@@ -125,11 +126,13 @@ WATERFALL_ARRAY_MODULES = {
 PKG_PREFIXES = (
     "com.android.",
     "com.miui.",
+    "com.miuix.",
     "com.xiaomi.",
     "miui.",
     "com.lbe.",
     "com.milink.",
     "com.newcall",
+    "com.os.callservice",
 )
 EXCLUDE_EXACT = {
     "com.android.compos.payload",
@@ -1354,22 +1357,313 @@ def _write_theme_values_xml(
     template: str,
     strings: dict[str, str],
     arrays: dict[str, list[str]],
+    pkg_attr: str | None = None,
 ) -> None:
+    pkg_frag = f' package="{xml_escape(pkg_attr)}"' if pkg_attr else ""
     lines = [
         "<?xml version='1.0' encoding='UTF-8'?>",
         f'<MIUI_Theme_Values template="{template}">',
     ]
     for name in sorted(strings):
         val = xml_escape(clean_xml_text(strings[name]))
-        lines.append(f'    <string name="{xml_escape(name)}">{val}</string>')
+        lines.append(f'    <string name="{xml_escape(name)}"{pkg_frag}>{val}</string>')
     for name in sorted(arrays):
-        lines.append(f'    <string-array name="{xml_escape(name)}">')
+        lines.append(f'    <string-array name="{xml_escape(name)}"{pkg_frag}>')
         for item in arrays[name]:
             lines.append(f"        <item>{xml_escape(clean_xml_text(item))}</item>")
         lines.append("    </string-array>")
     lines.append("</MIUI_Theme_Values>")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+FW_MIUI_PRIORITY_PREFIXES = (
+    "global_actions_",
+    "reboot_",
+    "shutdown_",
+    "btn_",
+    "button_text_",
+    "cancel",
+    "copy",
+    "paste",
+    "share",
+    "content_description_share",
+    "auto_start_",
+    "screenshot_",
+    "always",
+    "package_delete_",
+    "android_ringtone_",
+    "activity_package_delete_",
+    "apply_password_",
+)
+FW_MIUI_SKIP_SUBSTRS = (
+    "alipay",
+    "weixin",
+    "wechat",
+    "au_pay",
+    "livetalk",
+    "_preview",
+    "permdesc_",
+    "acousticguitar",
+    "country_name_",
+    "asus",
+    "ringtone_",
+)
+FW_MIUI_MAX_STRINGS = 60
+
+FW_RES_MAX_STRINGS = 60
+WF_FALLBACK_EXCLUDE = {"framework-res", "framework-miui-res", "com.miui.core", "com.miui.hybrid"}
+SKIP_TIER1_MODULES = {"com.android.camera"}
+MODULE_MAX_STRINGS = {
+    "com.android.settings": 6800,
+    "com.miui.securitycenter": 4400,
+    "com.android.browser": 2200,
+    "com.miui.voiceassist": 1800,
+    "com.miui.mediaeditor": 2000,
+    "com.xiaomi.market": 2000,
+    "com.android.systemui": 2700,
+}
+MEGA_NOISE_PREFIXES = (
+    "accessibility_",
+    "keywords_",
+    "a11y_",
+    "tts_",
+    "talkback_",
+    "permdesc_",
+    "policydesc_",
+    "legal_",
+    "privacy_policy",
+    "user_agreement_",
+    "sar_",
+    "appfunc_",
+    "supervision_",
+    "ldp_",
+    "chinese_",
+    "miheadset_",
+    "zen_",
+    "eap_",
+    "ca_cert",
+    "wapi_",
+    "dpp_",
+    "passpoint_",
+    "wifi_calling_",
+    "persosubstate",
+    "bt_map",
+    "bt_sap",
+    "bt_pan",
+    "hearing_aid",
+    "stylus_",
+    "keyboard_layout",
+    "aiclaw_",
+    "a2a_",
+    "mcp_",
+    "uiagent_",
+    "reading_",
+    "bookshelf_",
+    "feed_",
+    "peep_",
+    "ew_",
+    "warningcenter_",
+    "mivideo_",
+    "mibi_",
+    "xm_",
+)
+MEGA_UI_TOKENS = (
+    "title",
+    "header",
+    "label",
+    "category",
+    "menu",
+    "tab",
+    "btn",
+    "button",
+    "switch",
+    "toggle",
+    "dialog",
+    "action",
+    "settings",
+    "mode",
+    "status",
+    "wifi",
+    "bluetooth",
+    "display",
+    "sound",
+    "battery",
+    "security",
+    "privacy",
+    "lock",
+    "fingerprint",
+    "face",
+    "notification",
+    "home",
+    "wallpaper",
+    "theme",
+    "about",
+    "storage",
+    "memory",
+    "sim",
+    "network",
+    "hotspot",
+    "vpn",
+    "nfc",
+    "location",
+    "language",
+    "locale",
+    "date",
+    "time",
+    "keyboard",
+    "backup",
+    "reset",
+    "update",
+    "system",
+    "developer",
+    "usb",
+    "adb",
+    "app",
+    "permission",
+    "account",
+    "cloud",
+    "dark",
+    "night",
+    "font",
+    "refresh",
+    "brightness",
+    "volume",
+    "ringtone",
+    "gesture",
+    "navigation",
+    "power",
+    "screen",
+    "aod",
+    "quick",
+    "qs",
+    "control",
+    "clean",
+    "boost",
+    "scan",
+    "virus",
+    "search",
+    "download",
+    "history",
+    "bookmark",
+    "photo",
+    "edit",
+    "crop",
+    "filter",
+    "video",
+    "save",
+    "share",
+    "delete",
+    "cancel",
+    "ok",
+    "gb_",
+    "game_",
+    "gtb_",
+)
+FW_RES_PRIORITY_KEYS = {
+    "ok",
+    "cancel",
+    "yes",
+    "no",
+    "copy",
+    "cut",
+    "paste",
+    "paste_as_plain_text",
+    "selectAll",
+    "selectTextMode",
+    "share",
+    "autofill",
+    "alwaysUse",
+    "noApplications",
+    "whichApplication",
+    "whichViewApplication",
+    "whichHomeApplication",
+    "use_a_different_app",
+    "power_off",
+    "delete",
+    "save",
+    "allow",
+    "deny",
+    "more_item_label",
+    "loading",
+    "untitled",
+    "unknownName",
+    "default",
+    "am",
+    "pm",
+    "Midnight",
+    "Noon",
+    "app_info",
+    "force_close",
+    "wait",
+    "report",
+    "close",
+    "done",
+    "next",
+    "back",
+    "search",
+    "edit",
+    "add",
+    "remove",
+    "clear",
+    "reset",
+    "retry",
+    "continue",
+    "settings",
+    "help",
+}
+FW_RES_PRIORITY_PREFIXES = (
+    "resolver_",
+    "chooser_",
+    "global_action_",
+    "reboot_",
+    "shutdown_",
+    "usb_",
+    "battery_",
+    "volume_",
+    "notification_",
+    "dialog_",
+    "date_",
+    "time_",
+    "grant_credentials_",
+    "status_bar_",
+    "lockscreen_",
+    "keyguard_",
+    "fingerprint_",
+    "face_",
+    "biometric_",
+    "confirm_",
+)
+FW_RES_SKIP_SUBSTRS = (
+    "permdesc_",
+    "permlab_",
+    "policydesc_",
+    "policylab_",
+    "httperror",
+    "ssl_",
+    "capability_",
+    "a11y_",
+    "accessibility_",
+    "persosubstate_",
+    "mmrejectcause",
+    "bammi",
+    "cfmmi",
+    "clirmmi",
+    "clipmmi",
+    "cndmmi",
+    "cnipmmi",
+    "cnirmmi",
+    "colpmmi",
+    "colrmmi",
+    "cwmmi",
+    "dndmmi",
+    "wfc_",
+    "ims_",
+    "roaming_",
+    "emergency",
+    "common_last_name",
+    "date_and_time",
+)
 
 
 def cmd_build() -> int:
@@ -1382,6 +1676,10 @@ def cmd_build() -> int:
     cache: dict[str, str | None] = (
         json.loads(CACHE_PATH.read_text(encoding="utf-8")) if CACHE_PATH.is_file() else {}
     )
+    wf_exact, wf_arrays = load_waterfall_tm()
+    wf_by_mod: dict[str, dict[str, str]] = defaultdict(dict)
+    for (wf_mod, wf_key), wf_val in wf_exact.items():
+        wf_by_mod[wf_mod][wf_key] = wf_val
 
     if OUTPUT_THEME_DIR.exists():
         shutil.rmtree(OUTPUT_THEME_DIR)
@@ -1407,24 +1705,34 @@ def cmd_build() -> int:
     dropped_bad = 0
     dropped_unsafe = 0
 
-    for mod, mod_data in sorted(catalog["modules"].items()):
+    all_mods = sorted(set(catalog["modules"].keys()) | set(wf_by_mod.keys()) | set(wf_arrays.keys()))
+    for mod in all_mods:
         if mod in SKIP_BUILD_MODULES:
             continue
+        mod_data = catalog["modules"].get(mod, {"strings": {}, "arrays": {}})
         out_strings: dict[str, str] = {}
         out_arrays: dict[str, list[str]] = {}
 
         if mod == "framework-miui-res":
             fw_items = sorted(
                 mod_data["strings"].items(),
-                key=lambda kv: (0 if kv[1]["tier"] == 2 else 1, kv[0]),
+                key=lambda kv: (
+                    0 if kv[0].startswith(FW_MIUI_PRIORITY_PREFIXES) else 1,
+                    0 if kv[1]["tier"] == 2 else 1,
+                    kv[0],
+                ),
             )
             for key, info in fw_items:
+                if len(out_strings) >= FW_MIUI_MAX_STRINGS:
+                    break
+                if any(sub in key.lower() for sub in FW_MIUI_SKIP_SUBSTRS):
+                    continue
                 tier = info["tier"]
-                if tier != 2 and len(out_strings) >= 600:
+                if tier == 1:
                     continue
                 vi: str | None = None
                 src_ref = info.get("src", "")
-                if tier in (1, 2, 3):
+                if tier in (2, 3):
                     vi = info["vi"]
                 elif tier == 4:
                     vi = cache.get(_cache_key(info["sl"], info["src"]))
@@ -1435,6 +1743,48 @@ def cmd_build() -> int:
                 if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
                     dropped_bad += 1
                     continue
+                if src_ref and vi.strip() == src_ref.strip():
+                    continue
+                if src_ref and not fmt_matches(src_ref, vi):
+                    dropped_bad += 1
+                    continue
+                if is_unsafe_technical_entry(key, src_ref, vi, tier):
+                    dropped_unsafe += 1
+                    continue
+                out_strings[key] = vi
+                used_stats[f"tier{tier}"] += 1
+        elif mod == "framework-res":
+            fw_items = sorted(
+                mod_data["strings"].items(),
+                key=lambda kv: (
+                    0 if (kv[0] in FW_RES_PRIORITY_KEYS or kv[0].startswith(FW_RES_PRIORITY_PREFIXES)) else 1,
+                    0 if kv[1]["tier"] == 3 else 1,
+                    kv[0],
+                ),
+            )
+            for key, info in fw_items:
+                if len(out_strings) >= FW_RES_MAX_STRINGS:
+                    break
+                if any(sub in key.lower() for sub in FW_RES_SKIP_SUBSTRS):
+                    continue
+                tier = info["tier"]
+                if tier == 1:
+                    continue
+                vi = None
+                src_ref = info.get("src", "")
+                if tier in (2, 3):
+                    vi = info["vi"]
+                elif tier == 4:
+                    vi = cache.get(_cache_key(info["sl"], info["src"]))
+                if vi is None:
+                    dropped_bad += 1
+                    continue
+                vi = clean_xml_text(vi)
+                if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
+                    dropped_bad += 1
+                    continue
+                if src_ref and vi.strip() == src_ref.strip():
+                    continue
                 if src_ref and not fmt_matches(src_ref, vi):
                     dropped_bad += 1
                     continue
@@ -1444,8 +1794,11 @@ def cmd_build() -> int:
                 out_strings[key] = vi
                 used_stats[f"tier{tier}"] += 1
         else:
+            cand_tiers: dict[str, int] = {}
             for key, info in mod_data["strings"].items():
                 tier = info["tier"]
+                if tier == 1 and mod in SKIP_TIER1_MODULES:
+                    continue
                 vi = None
                 src_ref = info.get("src", "")
                 if tier in (1, 2, 3):
@@ -1460,6 +1813,8 @@ def cmd_build() -> int:
                 if not vi.strip() or CJK_RE.search(vi) or LEAK_RE.search(vi):
                     dropped_bad += 1
                     continue
+                if src_ref and vi.strip() == src_ref.strip():
+                    continue
                 if src_ref and not fmt_matches(src_ref, vi):
                     dropped_bad += 1
                     continue
@@ -1467,17 +1822,62 @@ def cmd_build() -> int:
                     dropped_unsafe += 1
                     continue
                 out_strings[key] = vi
+                cand_tiers[key] = tier
                 used_stats[f"tier{tier}"] += 1
+
+            # Supplement HyperOS 1-3 & shared MIUIX/core keys missing from HyperOS 4 APKs
+            if mod not in WF_FALLBACK_EXCLUDE:
+                for wf_key, wf_val in wf_by_mod.get(mod, {}).items():
+                    if wf_key in out_strings or TECH_KEY_RE.search(wf_key):
+                        continue
+                    wf_vi = clean_xml_text(wf_val)
+                    if not wf_vi.strip() or CJK_RE.search(wf_vi) or LEAK_RE.search(wf_vi):
+                        continue
+                    if is_unsafe_technical_entry(wf_key, wf_vi, wf_vi, 2):
+                        continue
+                    out_strings[wf_key] = wf_vi
+                    cand_tiers[wf_key] = 2
+                    used_stats["tier2_wf_fb"] += 1
+
+            cap = MODULE_MAX_STRINGS.get(mod)
+            if cap is not None and len(out_strings) > cap:
+                ranked = sorted(
+                    out_strings.items(),
+                    key=lambda kv: (
+                        0 if cand_tiers.get(kv[0], 4) == 2 else 1,
+                        0 if (mod == "com.miui.securitycenter" and ("gb_" in kv[0].lower() or "game" in kv[0].lower() or "gtb_" in kv[0].lower())) else 1,
+                        0 if not kv[0].lower().startswith(MEGA_NOISE_PREFIXES) else 2,
+                        0 if len(kv[1]) <= 45 else (1 if len(kv[1]) <= 90 else 2),
+                        0 if any(tok in kv[0].lower() for tok in MEGA_UI_TOKENS) else 1,
+                        0 if cand_tiers.get(kv[0], 4) == 3 else 1,
+                        len(kv[1]),
+                        kv[0],
+                    ),
+                )
+                out_strings = dict(ranked[:cap])
 
         for name, arr_info in mod_data.get("arrays", {}).items():
             tier = arr_info["tier"]
             if tier in (1, 2):
                 items = [clean_xml_text(x) for x in arr_info["vi"]]
-                if (
-                    items
-                    and all(not CJK_RE.search(x) and not LEAK_RE.search(x) for x in items)
-                    and all(not is_unsafe_technical_entry(name, x, x, tier) for x in items)
-                ):
+                if tier == 2:
+                    items_ok = (
+                        bool(items)
+                        and all(
+                            not CJK_RE.search(x)
+                            and not LEAK_RE.search(x)
+                            and not BEZIER_BAD_RE.search(x)
+                            and not _looks_like_svg_path(x)
+                            for x in items
+                        )
+                    )
+                else:
+                    items_ok = (
+                        bool(items)
+                        and all(not CJK_RE.search(x) and not LEAK_RE.search(x) for x in items)
+                        and all(not is_unsafe_technical_entry(name, x, x, tier) for x in items)
+                    )
+                if items_ok:
                     out_arrays[name] = items
                     used_stats[f"arr_tier{tier}"] += 1
             elif tier == 4:
@@ -1503,12 +1903,31 @@ def cmd_build() -> int:
                     out_arrays[name] = resolved_items
                     used_stats["arr_tier4"] += 1
 
+        if mod not in WF_FALLBACK_EXCLUDE:
+            for name, wf_items in wf_arrays.get(mod, {}).items():
+                if name in out_arrays or TECH_KEY_RE.search(name):
+                    continue
+                cleaned = [clean_xml_text(x) for x in wf_items]
+                if (
+                    cleaned
+                    and all(
+                        not CJK_RE.search(x)
+                        and not LEAK_RE.search(x)
+                        and not BEZIER_BAD_RE.search(x)
+                        and not _looks_like_svg_path(x)
+                        for x in cleaned
+                    )
+                ):
+                    out_arrays[name] = cleaned
+                    used_stats["arr_tier2_wf_fb"] += 1
+
         if not out_strings and not out_arrays:
             continue
 
         mod_dir = OUTPUT_THEME_DIR / mod
-        _write_theme_values_xml(mod_dir / "theme_values.xml", "LightTemplate", out_strings, out_arrays)
-        _write_theme_values_xml(mod_dir / "nightmode" / "theme_values.xml", "DarkTemplate", out_strings, out_arrays)
+        pkg_attr = "android" if mod == "framework-res" else ("android.miui" if mod == "framework-miui-res" else None)
+        _write_theme_values_xml(mod_dir / "theme_values.xml", "LightTemplate", out_strings, out_arrays, pkg_attr)
+        _write_theme_values_xml(mod_dir / "nightmode" / "theme_values.xml", "DarkTemplate", out_strings, out_arrays, pkg_attr)
         manifest_inner[mod] = {
             "compress_type": 8,
             "dirs": ["nightmode/"],
@@ -1527,8 +1946,8 @@ def cmd_build() -> int:
         "<MIUI-Theme>\n"
         "\t<version>1.0</version>\n"
         "\t<uiVersion>17</uiVersion>\n"
-        "\t<author>Stock VH</author>\n"
-        "\t<designer>Stock VH</designer>\n"
+        "\t<author>@phamtrihien</author>\n"
+        "\t<designer>@phamtrihien</designer>\n"
         "\t<title>HyperOS Mặc Định Việt Hoá</title>\n"
         "\t<description>Giữ nguyên giao diện mặc định Xiaomi, Việt hoá toàn bộ chuỗi hệ thống.</description>\n"
         "\t<resourceType>theme</resourceType>\n"
@@ -1566,12 +1985,14 @@ def cmd_build() -> int:
     print(
         f"String sources: Tier1(native)={used_stats['tier1']}, "
         f"Tier2(Waterfall)={used_stats['tier2']}, "
+        f"Tier2(WF-fallback)={used_stats['tier2_wf_fb']}, "
         f"Tier3(TM)={used_stats['tier3']}, "
         f"Tier4(translated)={used_stats['tier4']}"
     )
     print(
         f"Array sources: Tier1(native)={used_stats['arr_tier1']}, "
         f"Tier2(Waterfall)={used_stats['arr_tier2']}, "
+        f"Tier2(WF-fallback)={used_stats['arr_tier2_wf_fb']}, "
         f"Tier4(translated)={used_stats['arr_tier4']}"
     )
     print(f"Output MTZ: {OUTPUT_MTZ} ({OUTPUT_MTZ.stat().st_size:,} bytes)", flush=True)

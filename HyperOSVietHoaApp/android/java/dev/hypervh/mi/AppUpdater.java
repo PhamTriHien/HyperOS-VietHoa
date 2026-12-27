@@ -1,13 +1,19 @@
 package dev.hypervh.mi;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.net.Uri;
-import android.provider.Settings;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -61,6 +67,16 @@ public final class AppUpdater {
             this.apkUrl = apkUrl;
             this.apkSize = apkSize;
             this.sumsUrl = sumsUrl;
+        }
+    }
+
+    public static final class DownloadedUpdate {
+        public final String displayPath;
+        public final String releaseUrl;
+
+        public DownloadedUpdate(String displayPath, String releaseUrl) {
+            this.displayPath = displayPath;
+            this.releaseUrl = releaseUrl;
         }
     }
 
@@ -174,7 +190,11 @@ public final class AppUpdater {
         return new UpdateInfo(hasUpdate, current, tagName, htmlUrl, body, apkName, apkUrl, apkSize, sumsUrl);
     }
 
-    public static File downloadAndVerify(Context ctx, UpdateInfo info, ProgressListener listener) throws Exception {
+    public static DownloadedUpdate downloadAndVerifyToDownloads(
+        Context ctx,
+        UpdateInfo info,
+        ProgressListener listener
+    ) throws Exception {
         if (info.sumsUrl == null || info.sumsUrl.isEmpty()) {
             throw new IllegalStateException("Bản cập nhật thiếu tệp xác minh toàn vẹn.");
         }
@@ -188,82 +208,116 @@ public final class AppUpdater {
             throw new IllegalStateException("Không tìm thấy mã xác minh cho bản cập nhật.");
         }
 
-        File updatesDir = new File(ctx.getFilesDir(), "updates");
+        File updatesDir = new File(ctx.getCacheDir(), "updates");
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
             throw new IllegalStateException("Không tạo được thư mục tải cập nhật.");
         }
         String safeName = new File(info.apkName).getName();
         File partFile = new File(updatesDir, safeName + ".part");
-        File finalFile = new File(updatesDir, safeName);
 
-        HttpURLConnection conn = openGet(info.apkUrl, "application/octet-stream", ua);
         try {
-            long totalLen = conn.getContentLengthLong();
-            if (totalLen <= 0) {
-                totalLen = info.apkSize;
-            }
-            try (InputStream in = conn.getInputStream();
-                 OutputStream out = new FileOutputStream(partFile)) {
-                byte[] buf = new byte[65536];
-                long read = 0;
-                int lastPct = -1;
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    read += n;
-                    if (listener != null && totalLen > 0) {
-                        int pct = (int) Math.min(99, (read * 100L) / totalLen);
-                        if (pct != lastPct) {
-                            lastPct = pct;
-                            listener.onProgress(pct, String.format(Locale.US, "Đang tải bản mới... %d%%", pct));
+            HttpURLConnection conn = openGet(info.apkUrl, "application/octet-stream", ua);
+            try {
+                long totalLen = conn.getContentLengthLong();
+                if (totalLen <= 0) {
+                    totalLen = info.apkSize;
+                }
+                try (InputStream in = conn.getInputStream();
+                     OutputStream out = new FileOutputStream(partFile)) {
+                    byte[] buf = new byte[65536];
+                    long read = 0;
+                    int lastPct = -1;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                        read += n;
+                        if (listener != null && totalLen > 0) {
+                            int pct = (int) Math.min(99, (read * 100L) / totalLen);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                listener.onProgress(pct, String.format(Locale.US, "Đang tải bản mới... %d%%", pct));
+                            }
                         }
                     }
                 }
+            } finally {
+                conn.disconnect();
             }
+
+            if (listener != null) {
+                listener.onProgress(99, "Đang xác minh tệp cài đặt...");
+            }
+            if (!NativeThemeEngine.nativeVerifySha256(partFile.getAbsolutePath(), expected)) {
+                throw new IllegalStateException("Tệp cập nhật không khớp mã xác minh, đã huỷ.");
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver cr = ctx.getContentResolver();
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                cv.put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive");
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) {
+                    throw new IllegalStateException("Không tạo được tệp trong Download.");
+                }
+                try (InputStream in = new FileInputStream(partFile);
+                     OutputStream out = cr.openOutputStream(uri)) {
+                    if (out == null) {
+                        throw new IllegalStateException("Không mở được luồng ghi tệp.");
+                    }
+                    copyStream(in, out);
+                }
+            } else {
+                writeToDownloadsLegacy(partFile, safeName);
+            }
+
+            if (listener != null) {
+                listener.onProgress(100, "Đã lưu bản mới vào Download/" + safeName);
+            }
+            return new DownloadedUpdate("Download/" + safeName, info.releaseUrl);
         } finally {
-            conn.disconnect();
+            if (partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+            }
         }
-
-        if (listener != null) {
-            listener.onProgress(99, "Đang xác minh tệp cài đặt...");
-        }
-        if (!NativeThemeEngine.nativeVerifySha256(partFile.getAbsolutePath(), expected)) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            throw new IllegalStateException("Tệp cập nhật không khớp mã xác minh, đã huỷ.");
-        }
-
-        if (finalFile.exists() && !finalFile.delete()) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            throw new IllegalStateException("Không ghi đè được tệp cập nhật cũ.");
-        }
-        if (!partFile.renameTo(finalFile)) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            throw new IllegalStateException("Không hoàn tất được tệp cập nhật.");
-        }
-        if (listener != null) {
-            listener.onProgress(100, "Sẵn sàng cài đặt bản mới");
-        }
-        return finalFile;
     }
 
-    public static boolean installApk(Activity activity, File apkFile) {
-        if (!activity.getPackageManager().canRequestPackageInstalls()) {
-            Intent perm = new Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:" + activity.getPackageName())
-            );
-            perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            activity.startActivity(perm);
-            return false;
+    @SuppressWarnings("deprecation")
+    private static void writeToDownloadsLegacy(File src, String fileName) throws Exception {
+        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (!dlDir.exists() && !dlDir.mkdirs()) {
+            throw new IllegalStateException("Không tạo được thư mục Download.");
         }
-        Uri contentUri = ApkFileProvider.getUriForFile(apkFile);
-        Intent install = new Intent(Intent.ACTION_VIEW);
-        install.setDataAndType(contentUri, "application/vnd.android.package-archive");
-        install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-        activity.startActivity(install);
-        return true;
+        File outFile = new File(dlDir, fileName);
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(outFile)) {
+            copyStream(in, out);
+        }
+    }
+
+    private static void copyStream(InputStream in, OutputStream out) throws Exception {
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+    }
+
+    public static void openDownloadsOrRelease(Activity activity, String releaseUrl) {
+        Intent downloads = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+        downloads.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (activity.getPackageManager().resolveActivity(downloads, 0) != null) {
+            activity.startActivity(downloads);
+            return;
+        }
+        if (releaseUrl != null && !releaseUrl.isEmpty()) {
+            Intent browser = new Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl));
+            browser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (activity.getPackageManager().resolveActivity(browser, 0) != null) {
+                activity.startActivity(browser);
+            }
+        }
     }
 }

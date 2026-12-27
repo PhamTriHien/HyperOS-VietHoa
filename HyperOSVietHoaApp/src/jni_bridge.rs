@@ -4,9 +4,11 @@ use std::sync::Once;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jstring};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jstring};
 use serde_json::json;
 
+use crate::adb_client::{exec_shell, probe_adb};
+use crate::adb_pairing::pair_wireless;
 use crate::mtz_importer::{
     build_install_script, find_expected_sha256, inspect_mtz, is_newer_version, prepare_theme_data,
     verify_sha256,
@@ -70,6 +72,8 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativePrepareThemeD
     _class: JClass<'_>,
     mtz_path: JString<'_>,
     staging_dir: JString<'_>,
+    target_platform: jint,
+    target_adapter: JString<'_>,
 ) -> jstring {
     init_logger_once();
     let out = catch_unwind(AssertUnwindSafe(|| {
@@ -81,7 +85,17 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativePrepareThemeD
             .get_string(&staging_dir)
             .map_err(|e| format!("Lỗi đọc thư mục tạm: {e}"))?
             .into();
-        let prepared = prepare_theme_data(Path::new(&mtz_str), Path::new(&stage_str))?;
+        let adapter_str: String = env
+            .get_string(&target_adapter)
+            .map_err(|e| format!("Lỗi đọc phiên bản adapter: {e}"))?
+            .into();
+        let platform_u32 = u32::try_from(target_platform.max(0)).unwrap_or(0);
+        let prepared = prepare_theme_data(
+            Path::new(&mtz_str),
+            Path::new(&stage_str),
+            platform_u32,
+            &adapter_str,
+        )?;
         let mut obj = serde_json::to_value(prepared)
             .map_err(|e| format!("Lỗi đóng gói kết quả chuẩn bị: {e}"))?;
         if let Some(map) = obj.as_object_mut() {
@@ -178,4 +192,109 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeFindExpectedS
     .unwrap_or_default();
 
     to_jstring(&mut env, &found)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeAdbProbe(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key_dir: JString<'_>,
+    host: JString<'_>,
+    port: jint,
+    allow_prompt: jboolean,
+) -> jstring {
+    init_logger_once();
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let dir: String = env
+            .get_string(&key_dir)
+            .map_err(|e| format!("Lỗi đọc key_dir: {e}"))?
+            .into();
+        let host_str: String = env
+            .get_string(&host)
+            .map_err(|e| format!("Lỗi đọc host: {e}"))?
+            .into();
+        let port_u16 = u16::try_from(port).map_err(|_| "Cổng ADB không hợp lệ".to_owned())?;
+        let res = probe_adb(Path::new(&dir), &host_str, port_u16, allow_prompt == JNI_TRUE);
+        serde_json::to_string(&res).map_err(|e| format!("Lỗi mã hóa JSON: {e}"))
+    }))
+    .unwrap_or_else(|_| Err("Lỗi nội bộ khi kiểm tra ADB".to_owned()))
+    .unwrap_or_else(|e| {
+        json!({ "status": "ERROR", "banner": "", "error": e }).to_string()
+    });
+
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeAdbExec(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key_dir: JString<'_>,
+    host: JString<'_>,
+    port: jint,
+    command: JString<'_>,
+) -> jstring {
+    init_logger_once();
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let dir: String = env
+            .get_string(&key_dir)
+            .map_err(|e| format!("Lỗi đọc key_dir: {e}"))?
+            .into();
+        let host_str: String = env
+            .get_string(&host)
+            .map_err(|e| format!("Lỗi đọc host: {e}"))?
+            .into();
+        let cmd_str: String = env
+            .get_string(&command)
+            .map_err(|e| format!("Lỗi đọc lệnh ADB: {e}"))?
+            .into();
+        let port_u16 = u16::try_from(port).map_err(|_| "Cổng ADB không hợp lệ".to_owned())?;
+        let res = exec_shell(Path::new(&dir), &host_str, port_u16, &cmd_str)?;
+        Ok::<String, String>(
+            json!({
+                "ok": true,
+                "exit_code": res.exit_code,
+                "stdout": res.stdout,
+                "stderr": res.stderr
+            })
+            .to_string(),
+        )
+    }))
+    .unwrap_or_else(|_| Err("Lỗi nội bộ khi thực thi lệnh ADB".to_owned()))
+    .unwrap_or_else(|e| error_json(&e));
+
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeAdbPair(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    key_dir: JString<'_>,
+    host: JString<'_>,
+    port: jint,
+    pairing_code: JString<'_>,
+) -> jstring {
+    init_logger_once();
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let dir: String = env
+            .get_string(&key_dir)
+            .map_err(|e| format!("Lỗi đọc key_dir: {e}"))?
+            .into();
+        let host_str: String = env
+            .get_string(&host)
+            .map_err(|e| format!("Lỗi đọc host: {e}"))?
+            .into();
+        let code_str: String = env
+            .get_string(&pairing_code)
+            .map_err(|e| format!("Lỗi đọc mã ghép nối: {e}"))?
+            .into();
+        let port_u16 = u16::try_from(port).map_err(|_| "Cổng ghép nối không hợp lệ".to_owned())?;
+        pair_wireless(Path::new(&dir), &host_str, port_u16, &code_str)?;
+        Ok::<String, String>(json!({ "ok": true }).to_string())
+    }))
+    .unwrap_or_else(|_| Err("Lỗi nội bộ khi ghép nối ADB".to_owned()))
+    .unwrap_or_else(|e| error_json(&e));
+
+    to_jstring(&mut env, &out)
 }
