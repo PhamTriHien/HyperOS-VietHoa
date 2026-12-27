@@ -3,10 +3,15 @@ package dev.hypervh.mi;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
@@ -66,8 +71,12 @@ public final class MainActivity extends Activity {
     private boolean updating = false;
     private String lastInstalledThemeId = "";
     private AppUpdater.UpdateInfo pendingUpdate;
-    private AppUpdater.DownloadedUpdate downloadedUpdate;
+    private AppUpdater.VerifiedUpdate verifiedUpdate;
+    private String promptedUpdateTag = "";
+    private boolean waitingInstallPermission = false;
+    private boolean receiverRegistered = false;
 
+    private ScrollView rootScrollView;
     private LinearLayout updateCard;
     private TextView updateTitleView;
     private TextView updateNotesView;
@@ -104,6 +113,13 @@ public final class MainActivity extends Activity {
     private final LocalAdbManager.Listener localAdbListener =
         state -> runOnUiThread(this::refreshConnectionStatus);
 
+    private final BroadcastReceiver installResultReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            handleInstallResult(intent);
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -118,11 +134,24 @@ public final class MainActivity extends Activity {
 
         setContentView(buildContentView());
 
+        IntentFilter installFilter = new IntentFilter(AppUpdater.ACTION_INSTALL_RESULT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(installResultReceiver, installFilter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiverLegacy(installResultReceiver, installFilter);
+        }
+        receiverRegistered = true;
+
         LocalAdbManager.getInstance().start(this, localAdbListener);
 
         refreshConnectionStatus();
         prepareBundledAsset();
-        mainHandler.postDelayed(() -> runUpdateCheck(false), 1500);
+        updateExecutor.execute(() -> AppUpdater.cleanUpdateCache(MainActivity.this));
+        mainHandler.postDelayed(() -> runUpdateCheck(false), 500);
+    }
+
+    private void registerReceiverLegacy(BroadcastReceiver receiver, IntentFilter filter) {
+        registerReceiver(receiver, filter);
     }
 
     @Override
@@ -130,11 +159,37 @@ public final class MainActivity extends Activity {
         super.onResume();
         LocalAdbManager.getInstance().probeAsync(this);
         refreshConnectionStatus();
+        if (waitingInstallPermission
+            && !updating
+            && verifiedUpdate != null
+            && verifiedUpdate.apkFile.isFile()) {
+            waitingInstallPermission = false;
+            if (getPackageManager().canRequestPackageInstalls()) {
+                startInAppInstall(verifiedUpdate);
+            } else {
+                updateActionBtn.setEnabled(true);
+                updateActionBtn.setText("Cấp quyền & Cài đặt");
+                updateNotesView.setText(
+                    "Chưa bật quyền cài đặt từ nguồn này. Nhấn lại để cấp quyền và cài trong app."
+                );
+                showMessage(
+                    "Chưa bật quyền cài đặt từ nguồn này. Nhấn lại để cấp quyền và cài trong app.",
+                    true
+                );
+            }
+        }
     }
 
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
+        if (receiverRegistered) {
+            receiverRegistered = false;
+            try {
+                unregisterReceiver(installResultReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
         LocalAdbManager.getInstance().stop();
         executor.shutdownNow();
         updateExecutor.shutdownNow();
@@ -192,6 +247,7 @@ public final class MainActivity extends Activity {
 
     private View buildContentView() {
         ScrollView scroll = new ScrollView(this);
+        rootScrollView = scroll;
         scroll.setBackgroundColor(colorBg);
         scroll.setFillViewport(true);
 
@@ -251,7 +307,7 @@ public final class MainActivity extends Activity {
 
         updateActionBtn = new Button(this);
         updateActionBtn.setAllCaps(false);
-        updateActionBtn.setText("Tải & Cập nhật");
+        updateActionBtn.setText("Cập nhật trong app");
         updateActionBtn.setTextColor(Color.WHITE);
         updateActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         updateActionBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -613,21 +669,26 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     checkUpdateBtn.setEnabled(true);
                     if (info.hasUpdate) {
+                        if (pendingUpdate == null || !info.latestTag.equals(pendingUpdate.latestTag)) {
+                            verifiedUpdate = null;
+                        }
                         pendingUpdate = info;
-                        downloadedUpdate = null;
                         updateTitleView.setText("Có bản cập nhật mới " + info.latestTag);
                         String noteText = info.notes.isEmpty()
-                            ? "Nhấn nút bên dưới để tải bản mới về thư mục Download."
+                            ? "Nhấn nút bên dưới để tải và cập nhật trực tiếp trong app."
                             : info.notes.length() > 160
                                 ? info.notes.substring(0, 160) + "..."
                                 : info.notes;
                         updateNotesView.setText(noteText);
                         updateProgressBar.setVisibility(View.GONE);
-                        updateActionBtn.setText("Tải & Cập nhật");
+                        updateActionBtn.setText("Cập nhật trong app");
                         updateActionBtn.setEnabled(true);
                         updateCard.setVisibility(View.VISIBLE);
-                        if (manual) {
-                            showMessage("Đã tìm thấy bản cập nhật " + info.latestTag + ".", false);
+                        if (!isFinishing()
+                            && !isDestroyed()
+                            && (manual || !info.latestTag.equals(promptedUpdateTag))) {
+                            promptedUpdateTag = info.latestTag;
+                            showUpdateAvailableDialog(info);
                         }
                     } else if (manual) {
                         showMessage("Bạn đang dùng phiên bản mới nhất (" + info.currentVersion + ").", false);
@@ -645,20 +706,51 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void showUpdateAvailableDialog(AppUpdater.UpdateInfo info) {
+        StringBuilder body = new StringBuilder();
+        body.append("Phiên bản hiện tại: ").append(info.currentVersion).append('\n');
+        body.append("Phiên bản mới: ").append(info.latestTag).append("\n\n");
+        if (!info.notes.isEmpty()) {
+            String trimmed = info.notes.length() > 320
+                ? info.notes.substring(0, 320) + "..."
+                : info.notes;
+            body.append(trimmed).append("\n\n");
+        }
+        body.append("Ứng dụng sẽ tải và cài đặt trực tiếp ngay trong app.");
+
+        new AlertDialog.Builder(this)
+            .setTitle("Có bản cập nhật mới " + info.latestTag)
+            .setMessage(body.toString())
+            .setNegativeButton("Để sau", null)
+            .setPositiveButton("Cập nhật ngay", (dialog, which) -> {
+                if (rootScrollView != null) {
+                    rootScrollView.smoothScrollTo(0, 0);
+                }
+                onUpdateActionClicked();
+            })
+            .show();
+    }
+
     private void onUpdateActionClicked() {
         if (updating || pendingUpdate == null) {
             return;
         }
-        if (downloadedUpdate != null) {
-            AppUpdater.openDownloadsOrRelease(this, downloadedUpdate.releaseUrl);
+        if (verifiedUpdate != null
+            && verifiedUpdate.apkFile.isFile()
+            && verifiedUpdate.tagName.equals(pendingUpdate.latestTag)) {
+            if (getPackageManager().canRequestPackageInstalls()) {
+                startInAppInstall(verifiedUpdate);
+            } else {
+                waitingInstallPermission = true;
+                updateActionBtn.setText("Cấp quyền & Cài đặt");
+                String msg = "Hãy bật \"Cho phép từ nguồn này\" rồi quay lại app để tự động cài đặt.";
+                updateNotesView.setText(msg);
+                showMessage(msg, false);
+                AppUpdater.openUnknownSourcesSettings(this);
+            }
             return;
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-            && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED) {
-            AppUpdater.openDownloadsOrRelease(this, pendingUpdate.releaseUrl);
-            return;
-        }
+
         updating = true;
         updateActionBtn.setEnabled(false);
         updateActionBtn.setText("Đang tải...");
@@ -667,7 +759,7 @@ public final class MainActivity extends Activity {
         final AppUpdater.UpdateInfo info = pendingUpdate;
         updateExecutor.execute(() -> {
             try {
-                AppUpdater.DownloadedUpdate dl = AppUpdater.downloadAndVerifyToDownloads(
+                AppUpdater.VerifiedUpdate dl = AppUpdater.downloadAndVerifyInCache(
                     MainActivity.this,
                     info,
                     (percent, label) -> runOnUiThread(() -> {
@@ -676,29 +768,135 @@ public final class MainActivity extends Activity {
                     })
                 );
                 runOnUiThread(() -> {
-                    updating = false;
-                    downloadedUpdate = dl;
-                    updateActionBtn.setEnabled(true);
-                    updateActionBtn.setText("Mở thư mục Tải xuống");
-                    updateProgressBar.setVisibility(View.GONE);
-                    showMessage(
-                        "Đã tải & xác minh " + dl.displayPath + ". Nhấn tệp trong Tải xuống để cài đặt.",
-                        false
-                    );
-                    AppUpdater.openDownloadsOrRelease(MainActivity.this, dl.releaseUrl);
+                    verifiedUpdate = dl;
+                    if (isFinishing() || isDestroyed()) {
+                        updating = false;
+                        return;
+                    }
+                    if (getPackageManager().canRequestPackageInstalls()) {
+                        startInAppInstall(dl);
+                    } else {
+                        updating = false;
+                        waitingInstallPermission = true;
+                        updateProgressBar.setVisibility(View.GONE);
+                        updateActionBtn.setEnabled(true);
+                        updateActionBtn.setText("Cấp quyền & Cài đặt");
+                        String msg = "Đã tải & xác minh bản mới trong app. Bật \"Cho phép từ nguồn này\" rồi quay lại để tự động cài đặt.";
+                        updateNotesView.setText(msg);
+                        showMessage(msg, false);
+                        AppUpdater.openUnknownSourcesSettings(MainActivity.this);
+                    }
                 });
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : "Tải bản cập nhật thất bại.";
                 runOnUiThread(() -> {
                     updating = false;
                     updateActionBtn.setEnabled(true);
-                    updateActionBtn.setText("Thử tải lại");
+                    updateActionBtn.setText("Thử cập nhật lại");
                     updateProgressBar.setVisibility(View.GONE);
                     updateNotesView.setText(msg);
                     showMessage(msg, true);
                 });
             }
         });
+    }
+
+    private void startInAppInstall(AppUpdater.VerifiedUpdate ready) {
+        updating = true;
+        updateActionBtn.setEnabled(false);
+        updateActionBtn.setText("Đang cài đặt...");
+        updateProgressBar.setProgress(99);
+        updateProgressBar.setVisibility(View.VISIBLE);
+        updateNotesView.setText("Đang nạp gói cập nhật vào hệ thống...");
+        updateExecutor.execute(() -> {
+            try {
+                if (!NativeThemeEngine.nativeVerifySha256(ready.apkFile.getAbsolutePath(), ready.sha256)) {
+                    throw new IllegalStateException("Tệp cập nhật tạm không còn hợp lệ, vui lòng tải lại.");
+                }
+                AppUpdater.commitPackageInstallerSession(MainActivity.this, ready.apkFile);
+            } catch (Throwable t) {
+                String msg = t.getMessage() != null ? t.getMessage() : "Không thể khởi chạy cài đặt trong app.";
+                runOnUiThread(() -> {
+                    updating = false;
+                    if (!ready.apkFile.isFile()) {
+                        verifiedUpdate = null;
+                    }
+                    updateProgressBar.setVisibility(View.GONE);
+                    updateActionBtn.setEnabled(true);
+                    updateActionBtn.setText("Thử cập nhật lại");
+                    updateNotesView.setText(msg);
+                    showMessage(msg, true);
+                });
+            }
+        });
+    }
+
+    private void handleInstallResult(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+        String detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        switch (status) {
+            case PackageInstaller.STATUS_PENDING_USER_ACTION: {
+                Intent confirm = AppUpdater.extractConfirmationIntent(intent);
+                if (confirm != null && !isFinishing() && !isDestroyed()) {
+                    try {
+                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        updateNotesView.setText("Xác nhận cập nhật trong hộp thoại hệ thống...");
+                        startActivity(confirm);
+                    } catch (Throwable t) {
+                        updating = false;
+                        updateProgressBar.setVisibility(View.GONE);
+                        updateActionBtn.setEnabled(true);
+                        updateActionBtn.setText("Cài đặt bản cập nhật");
+                        String msg = t.getMessage() != null ? t.getMessage() : "Không mở được hộp thoại xác nhận cập nhật.";
+                        updateNotesView.setText(msg);
+                        showMessage(msg, true);
+                    }
+                }
+                break;
+            }
+            case PackageInstaller.STATUS_SUCCESS:
+                updating = false;
+                verifiedUpdate = null;
+                updateProgressBar.setVisibility(View.GONE);
+                updateActionBtn.setEnabled(false);
+                updateActionBtn.setText("Đã cập nhật");
+                updateNotesView.setText("Đã cập nhật thành công!");
+                showMessage("Đã cập nhật thành công!", false);
+                updateExecutor.execute(() -> AppUpdater.cleanUpdateCache(MainActivity.this));
+                break;
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                updating = false;
+                updateProgressBar.setVisibility(View.GONE);
+                updateActionBtn.setEnabled(true);
+                updateActionBtn.setText("Cài đặt bản cập nhật");
+                updateNotesView.setText("Đã huỷ cài đặt bản cập nhật. Nhấn lại để cài trong app.");
+                showMessage("Đã huỷ cài đặt bản cập nhật. Nhấn lại để cài trong app.", false);
+                break;
+            default: {
+                String msg;
+                if (status == PackageInstaller.STATUS_FAILURE_CONFLICT) {
+                    msg = "Cập nhật thất bại: chữ ký ứng dụng không khớp.";
+                } else if (status == PackageInstaller.STATUS_FAILURE_STORAGE) {
+                    msg = "Cập nhật thất bại: không đủ dung lượng trống.";
+                } else if (status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
+                    msg = "Cập nhật thất bại: bản này không tương thích thiết bị.";
+                } else if (detail != null && !detail.trim().isEmpty()) {
+                    msg = "Cập nhật thất bại: " + detail.trim();
+                } else {
+                    msg = "Cập nhật thất bại (mã " + status + ").";
+                }
+                updating = false;
+                updateProgressBar.setVisibility(View.GONE);
+                updateActionBtn.setEnabled(true);
+                updateActionBtn.setText("Thử cập nhật lại");
+                updateNotesView.setText(msg);
+                showMessage(msg, true);
+                break;
+            }
+        }
     }
 
     private void refreshConnectionStatus() {

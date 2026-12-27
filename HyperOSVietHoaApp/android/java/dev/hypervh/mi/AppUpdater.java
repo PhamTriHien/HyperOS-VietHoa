@@ -1,16 +1,13 @@
 package dev.hypervh.mi;
 
-import android.app.Activity;
-import android.app.DownloadManager;
-import android.content.ContentResolver;
-import android.content.ContentValues;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
-import android.provider.MediaStore;
+import android.provider.Settings;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -27,6 +24,7 @@ import org.json.JSONObject;
 
 public final class AppUpdater {
     public static final String REPO = "PhamTriHien/HyperOS-VietHoa";
+    public static final String ACTION_INSTALL_RESULT = "dev.hypervh.mi.action.SELF_UPDATE_STATUS";
     private static final String LATEST_API_URL =
         "https://api.github.com/repos/" + REPO + "/releases/latest";
     private static final int TIMEOUT_MS = 12000;
@@ -70,13 +68,15 @@ public final class AppUpdater {
         }
     }
 
-    public static final class DownloadedUpdate {
-        public final String displayPath;
-        public final String releaseUrl;
+    public static final class VerifiedUpdate {
+        public final File apkFile;
+        public final String sha256;
+        public final String tagName;
 
-        public DownloadedUpdate(String displayPath, String releaseUrl) {
-            this.displayPath = displayPath;
-            this.releaseUrl = releaseUrl;
+        public VerifiedUpdate(File apkFile, String sha256, String tagName) {
+            this.apkFile = apkFile;
+            this.sha256 = sha256;
+            this.tagName = tagName;
         }
     }
 
@@ -91,6 +91,36 @@ public final class AppUpdater {
         } catch (Throwable ignored) {
         }
         return "1.0.0";
+    }
+
+    public static void cleanUpdateCache(Context ctx) {
+        File updatesDir = new File(ctx.getCacheDir(), "updates");
+        if (!updatesDir.isDirectory()) {
+            return;
+        }
+        File[] files = updatesDir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            deleteQuietly(f);
+        }
+    }
+
+    private static void deleteQuietly(File file) {
+        if (file == null || !file.exists()) {
+            return;
+        }
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteQuietly(child);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
     }
 
     static HttpURLConnection openGet(String rawUrl, String accept, String ua) throws Exception {
@@ -190,7 +220,7 @@ public final class AppUpdater {
         return new UpdateInfo(hasUpdate, current, tagName, htmlUrl, body, apkName, apkUrl, apkSize, sumsUrl);
     }
 
-    public static DownloadedUpdate downloadAndVerifyToDownloads(
+    public static VerifiedUpdate downloadAndVerifyInCache(
         Context ctx,
         UpdateInfo info,
         ProgressListener listener
@@ -210,10 +240,14 @@ public final class AppUpdater {
 
         File updatesDir = new File(ctx.getCacheDir(), "updates");
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-            throw new IllegalStateException("Không tạo được thư mục tải cập nhật.");
+            throw new IllegalStateException("Không tạo được thư mục tạm cập nhật.");
         }
+        cleanUpdateCache(ctx);
+
         String safeName = new File(info.apkName).getName();
         File partFile = new File(updatesDir, safeName + ".part");
+        File verifiedFile = new File(updatesDir, safeName);
+        boolean completed = false;
 
         try {
             HttpURLConnection conn = openGet(info.apkUrl, "application/octet-stream", ua);
@@ -232,10 +266,13 @@ public final class AppUpdater {
                         out.write(buf, 0, n);
                         read += n;
                         if (listener != null && totalLen > 0) {
-                            int pct = (int) Math.min(99, (read * 100L) / totalLen);
+                            int pct = (int) Math.min(95, (read * 95L) / totalLen);
                             if (pct != lastPct) {
                                 lastPct = pct;
-                                listener.onProgress(pct, String.format(Locale.US, "Đang tải bản mới... %d%%", pct));
+                                listener.onProgress(
+                                    pct,
+                                    String.format(Locale.US, "Đang tải bản cập nhật... %d%%", pct)
+                                );
                             }
                         }
                     }
@@ -245,55 +282,113 @@ public final class AppUpdater {
             }
 
             if (listener != null) {
-                listener.onProgress(99, "Đang xác minh tệp cài đặt...");
+                listener.onProgress(96, "Đang xác minh toàn vẹn...");
             }
             if (!NativeThemeEngine.nativeVerifySha256(partFile.getAbsolutePath(), expected)) {
                 throw new IllegalStateException("Tệp cập nhật không khớp mã xác minh, đã huỷ.");
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentResolver cr = ctx.getContentResolver();
-                ContentValues cv = new ContentValues();
-                cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-                cv.put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive");
-                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                if (uri == null) {
-                    throw new IllegalStateException("Không tạo được tệp trong Download.");
-                }
+            if (verifiedFile.exists()) {
+                deleteQuietly(verifiedFile);
+            }
+            if (!partFile.renameTo(verifiedFile)) {
                 try (InputStream in = new FileInputStream(partFile);
-                     OutputStream out = cr.openOutputStream(uri)) {
-                    if (out == null) {
-                        throw new IllegalStateException("Không mở được luồng ghi tệp.");
-                    }
+                     OutputStream out = new FileOutputStream(verifiedFile)) {
                     copyStream(in, out);
                 }
-            } else {
-                writeToDownloadsLegacy(partFile, safeName);
+                deleteQuietly(partFile);
             }
 
             if (listener != null) {
-                listener.onProgress(100, "Đã lưu bản mới vào Download/" + safeName);
+                listener.onProgress(98, "Đã xác minh, chuẩn bị cài đặt...");
             }
-            return new DownloadedUpdate("Download/" + safeName, info.releaseUrl);
+            completed = true;
+            return new VerifiedUpdate(verifiedFile, expected, info.latestTag);
         } finally {
-            if (partFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                partFile.delete();
+            if (!completed) {
+                deleteQuietly(partFile);
+                deleteQuietly(verifiedFile);
             }
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private static void writeToDownloadsLegacy(File src, String fileName) throws Exception {
-        File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        if (!dlDir.exists() && !dlDir.mkdirs()) {
-            throw new IllegalStateException("Không tạo được thư mục Download.");
+    public static void commitPackageInstallerSession(Context ctx, File apkFile) throws Exception {
+        if (apkFile == null || !apkFile.isFile() || apkFile.length() <= 0) {
+            throw new IllegalStateException("Tệp cập nhật tạm không tồn tại.");
         }
-        File outFile = new File(dlDir, fileName);
-        try (InputStream in = new FileInputStream(src);
-             OutputStream out = new FileOutputStream(outFile)) {
-            copyStream(in, out);
+        long length = apkFile.length();
+        PackageInstaller installer = ctx.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL
+        );
+        params.setAppPackageName(ctx.getPackageName());
+        params.setSize(length);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+        }
+
+        int sessionId = installer.createSession(params);
+        PackageInstaller.Session session = installer.openSession(sessionId);
+        boolean committed = false;
+        try {
+            try (InputStream in = new FileInputStream(apkFile);
+                 OutputStream out = session.openWrite("hypervh_update", 0, length)) {
+                copyStream(in, out);
+                session.fsync(out);
+            }
+
+            Intent statusIntent = new Intent(ACTION_INSTALL_RESULT);
+            statusIntent.setPackage(ctx.getPackageName());
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                piFlags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(
+                ctx,
+                sessionId,
+                statusIntent,
+                piFlags
+            );
+            session.commit(pendingIntent.getIntentSender());
+            committed = true;
+        } finally {
+            if (!committed) {
+                try {
+                    session.abandon();
+                } catch (Throwable ignored) {
+                }
+            }
+            session.close();
+        }
+    }
+
+    public static Intent extractConfirmationIntent(Intent src) {
+        if (src == null) {
+            return null;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return src.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+        }
+        return extractConfirmationIntentLegacy(src);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent extractConfirmationIntentLegacy(Intent src) {
+        return src.getParcelableExtra(Intent.EXTRA_INTENT);
+    }
+
+    public static void openUnknownSourcesSettings(Context ctx) {
+        Uri pkgUri = Uri.parse("package:" + ctx.getPackageName());
+        Intent unknownSources = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri);
+        unknownSources.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (ctx.getPackageManager().resolveActivity(unknownSources, 0) != null) {
+            ctx.startActivity(unknownSources);
+            return;
+        }
+        Intent appDetails = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri);
+        appDetails.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (ctx.getPackageManager().resolveActivity(appDetails, 0) != null) {
+            ctx.startActivity(appDetails);
         }
     }
 
@@ -302,22 +397,6 @@ public final class AppUpdater {
         int n;
         while ((n = in.read(buf)) > 0) {
             out.write(buf, 0, n);
-        }
-    }
-
-    public static void openDownloadsOrRelease(Activity activity, String releaseUrl) {
-        Intent downloads = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
-        downloads.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (activity.getPackageManager().resolveActivity(downloads, 0) != null) {
-            activity.startActivity(downloads);
-            return;
-        }
-        if (releaseUrl != null && !releaseUrl.isEmpty()) {
-            Intent browser = new Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl));
-            browser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (activity.getPackageManager().resolveActivity(browser, 0) != null) {
-                activity.startActivity(browser);
-            }
         }
     }
 }

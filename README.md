@@ -13,13 +13,13 @@ Bộ công cụ trích xuất, Việt hoá toàn diện giao diện gốc **Hype
   - Bảo vệ toàn bộ biến định dạng (`%s`, `%1$d`, thẻ HTML) để tránh lỗi crash ứng dụng.
 - **Ứng dụng cài đặt Android tối giản quyền (`HyperOS_VietHoa_Mi-vX.Y.Z-arm64.apk`):**
   - **Không phụ thuộc Shizuku**, không kèm thư viện Java bên thứ ba: tự động kết nối Gỡ lỗi không dây (TLS 1.3) hoặc Gỡ lỗi USB tích hợp bằng Rust.
-  - **An toàn hơn với ứng dụng ngân hàng:** không đăng ký dịch vụ Trợ năng (`AccessibilityService`), không xin quyền `REQUEST_INSTALL_PACKAGES`, không có `ShizukuProvider` hay `INTERACT_ACROSS_USERS_FULL`.
+  - **An toàn hơn với ứng dụng ngân hàng:** không đăng ký dịch vụ Trợ năng (`AccessibilityService`), không có `ShizukuProvider`, không `INTERACT_ACROSS_USERS_FULL`, không Root và không `ApkFileProvider`. Chỉ giữ `REQUEST_INSTALL_PACKAGES` để cập nhật trực tiếp trong app qua Android `PackageInstaller.Session`.
   - **Tự động tương thích đa thiết bị HyperOS 1 / 2 / 3 / 4 & MIUI 14:** tự nhận diện `ro.mi.os.version.code` / `ro.miui.ui.version.code` để gắn đúng `platform` và `miuiAdapterVersion` trên từng máy (Xiaomi 13/14/15, Redmi K50 Gaming, K60, K70 / K70 Gaming / K70 Pro / K70 Ultra / K70E, K80, POCO…).
   - Tích hợp sẵn gói giao diện `.mtz`, kiểm tra toàn vẹn SHA-256 trước khi nạp.
   - **Tự động nạp & áp dụng 1 chạm** thẳng vào ứng dụng **Chủ đề** (khắc phục lỗi *"Unfortunately, our server is down"* bằng đường dẫn nội bộ hợp lệ).
   - Tự động đổi ngôn ngữ hệ thống mặc định sang **Tiếng Việt (`vi-VN`)** bằng `settings put system system_locales vi-VN` + `cmd locale set-device-locale vi-VN`.
   - **Khôi phục cấu hình gốc 1 chạm:** gỡ sạch toàn bộ tệp Việt hoá đã nạp (không ảnh hưởng chủ đề gốc hay chủ đề khác), tự động áp dụng lại chủ đề **Mặc định** của Xiaomi và khôi phục ngôn ngữ ban đầu.
-  - **Tự động kiểm tra bản cập nhật mới** từ GitHub Releases (`PhamTriHien/HyperOS-VietHoa`), xác minh bắt buộc theo `SHA256SUMS.txt` và lưu tệp APK đã xác minh vào thư mục `Download/` rồi mở Tải xuống để người dùng tự cài đặt.
+  - **Tự động kiểm tra & cập nhật trực tiếp trong app:** kiểm tra bản mới từ GitHub Releases (`PhamTriHien/HyperOS-VietHoa`) ngay khi mở app, hiện hộp thoại thông báo bản mới, xác minh bắt buộc theo `SHA256SUMS.txt` trong bộ nhớ đệm riêng của app và cài trực tiếp qua `PackageInstaller.Session` mà không tải ra thư mục `Download/` hay mở trình duyệt ngoài.
 
 ## Hướng dẫn cài đặt trên điện thoại Xiaomi / Redmi / POCO
 
