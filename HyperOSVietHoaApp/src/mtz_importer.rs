@@ -738,7 +738,6 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          cp -f \"$SRC_MTZ\" \"$SNAP\"\n\
          chmod 0664 \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
-         am kill-all 2>/dev/null || true\n\
          {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
@@ -823,7 +822,6 @@ pub fn build_reset_script(current_theme_id: &str, last_theme_id: &str, mtz_sha1:
          {rights_cleanup_line}\
          rm -f \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
-         am kill-all 2>/dev/null || true\n\
          {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
          echo 'RESET_OK'\n"
     )

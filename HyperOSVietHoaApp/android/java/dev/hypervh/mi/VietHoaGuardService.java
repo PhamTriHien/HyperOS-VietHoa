@@ -29,6 +29,7 @@ public final class VietHoaGuardService extends Service {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock receiverWakeLock;
+    private Runnable pendingCheckTask;
     private boolean receiverRegistered = false;
 
     public static boolean isRunning() {
@@ -37,7 +38,9 @@ public final class VietHoaGuardService extends Service {
 
     private final LocalAdbManager.Listener adbObserver = state -> {
         if (state == LocalAdbManager.State.READY_TLS || state == LocalAdbManager.State.READY_TCP) {
-            scheduleCheck("adb_connected", 1_000L, true);
+            if (!VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
+                scheduleCoalescedCheck("adb_connected", 3_000L, true);
+            }
         }
     };
 
@@ -52,23 +55,28 @@ public final class VietHoaGuardService extends Service {
                 if (isOrderedBroadcast()) {
                     abortBroadcast();
                 }
-                holdWakeLockBriefly();
-                scheduleCheck("check_time_up_early", 5_000L, true);
-                scheduleCheck("check_time_up_late", 18_000L, true);
-            } else if (ACTION_THEME_CHANGED.equals(action)) {
-                holdWakeLockBriefly();
-                scheduleCheck("theme_changed", 2_500L, false);
+                if (!VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
+                    holdWakeLockBriefly();
+                    scheduleCoalescedCheck("check_time_up_early", 8_000L, true);
+                    scheduleFollowUpCheck("check_time_up_late", 22_000L, true);
+                }
+                return;
+            }
+            if (VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
+                return;
+            }
+            if (ACTION_THEME_CHANGED.equals(action)) {
+                scheduleCoalescedCheck("theme_changed", 4_000L, false);
             } else if (Intent.ACTION_LOCALE_CHANGED.equals(action)) {
-                holdWakeLockBriefly();
-                scheduleCheck("locale_changed", 2_000L, true);
+                scheduleCoalescedCheck("locale_changed", 4_000L, false);
             } else if (Intent.ACTION_CONFIGURATION_CHANGED.equals(action)) {
-                scheduleCheck("config_changed", 3_000L, false);
+                scheduleCoalescedCheck("config_changed", 5_000L, false);
             } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
                 boolean urgent = VietHoaGuard.isPendingOnUnlock(VietHoaGuardService.this);
-                scheduleCheck("user_present", urgent ? 500L : 1_500L, urgent);
+                scheduleCoalescedCheck("user_present", urgent ? 1_000L : 2_000L, urgent);
             } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
                 if (VietHoaGuard.isPendingOnUnlock(VietHoaGuardService.this)) {
-                    scheduleCheck("screen_on_pending", 1_500L, false);
+                    scheduleCoalescedCheck("screen_on_pending", 2_000L, false);
                 }
             }
         }
@@ -102,11 +110,11 @@ public final class VietHoaGuardService extends Service {
         VietHoaGuard.scheduleWatchdogJob(this);
 
         if (ACTION_FORCE_RESTORE.equals(action)) {
-            scheduleCheck("force_restore", 0L, true);
+            scheduleCoalescedCheck("force_restore", 0L, true);
         } else if (ACTION_CHECK_NOW.equals(action)) {
-            scheduleCheck("check_now", 500L, false);
-        } else {
-            scheduleCheck("service_start", 1_500L, false);
+            scheduleCoalescedCheck("check_now", 1_000L, false);
+        } else if (!VietHoaGuard.isWithinApplyGraceWindow(this)) {
+            scheduleCoalescedCheck("service_start", 3_000L, false);
         }
         return START_STICKY;
     }
@@ -181,24 +189,39 @@ public final class VietHoaGuardService extends Service {
         }
     }
 
-    private void scheduleCheck(String reason, long delayMs, boolean forceIgnoreCooldown) {
-        Runnable task = () -> executor.execute(() -> {
+    private void scheduleCoalescedCheck(String reason, long delayMs, boolean ignoreFailureBackoff) {
+        if (pendingCheckTask != null) {
+            mainHandler.removeCallbacks(pendingCheckTask);
+        }
+        Runnable task = () -> runCheckAsync(reason, ignoreFailureBackoff);
+        pendingCheckTask = task;
+        if (delayMs <= 0L) {
+            mainHandler.post(task);
+        } else {
+            mainHandler.postDelayed(task, delayMs);
+        }
+    }
+
+    private void scheduleFollowUpCheck(String reason, long delayMs, boolean ignoreFailureBackoff) {
+        mainHandler.postDelayed(() -> runCheckAsync(reason, ignoreFailureBackoff), delayMs);
+    }
+
+    private void runCheckAsync(String reason, boolean ignoreFailureBackoff) {
+        if (VietHoaGuard.isWithinApplyGraceWindow(this)) {
+            return;
+        }
+        executor.execute(() -> {
             PowerManager.WakeLock wakeLock = acquireShortWakeLock();
             try {
                 if (!VietHoaGuard.isAutoKeepEnabled(VietHoaGuardService.this)) {
                     stopSelf();
                     return;
                 }
-                VietHoaGuard.restoreIfNeeded(VietHoaGuardService.this, reason, forceIgnoreCooldown);
+                VietHoaGuard.restoreIfNeeded(VietHoaGuardService.this, reason, ignoreFailureBackoff);
             } finally {
                 releaseQuietly(wakeLock);
             }
         });
-        if (delayMs <= 0L) {
-            task.run();
-        } else {
-            mainHandler.postDelayed(task, delayMs);
-        }
     }
 
     private void holdWakeLockBriefly() {

@@ -215,20 +215,6 @@ public final class ThemeBridge {
         }
     }
 
-    public static boolean dismissThemeDetailIfForegroundViaAdb(Context ctx) {
-        String cmd = "focus=$(dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4); "
-            + "case \"$focus\" in "
-            + "*com.android.thememanager*ThemeDetailActivity*) input keyevent 4; echo DISMISSED ;; "
-            + "*) echo SKIPPED ;; "
-            + "esac";
-        try {
-            ExecResult r = execPrivileged(ctx, cmd);
-            return r.exitCode == 0 && r.stdout != null && r.stdout.contains("DISMISSED");
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
     public static Boolean isThemeInstalledOnDeviceViaAdb(Context ctx, String themeId) {
         if (!isSafeThemeId(themeId)) {
             return null;
@@ -445,7 +431,29 @@ public final class ThemeBridge {
         return execPrivileged(ctx, cmd);
     }
 
+    public static ExecResult ensureDeviceLocale(Context ctx, String localeTag) throws Exception {
+        String safe = normalizePrimaryLocale(localeTag);
+        if (safe.isEmpty()) {
+            throw new IllegalArgumentException("Mã ngôn ngữ không hợp lệ.");
+        }
+        String cmd = "s=$(settings get system system_locales 2>/dev/null | tr -d '\\r\\n'); "
+            + "p=$(getprop persist.sys.locale 2>/dev/null | tr -d '\\r\\n'); "
+            + "if [ \"$s\" = '" + safe + "' ] && [ \"$p\" = '" + safe + "' ]; then "
+            + "echo 'LOCALE_ALREADY_SET'; "
+            + "else "
+            + "settings put system system_locales '" + safe + "'; "
+            + "cmd locale set-device-locale '" + safe + "' 2>/dev/null || true; "
+            + "setprop persist.sys.locale '" + safe + "' 2>/dev/null || true; "
+            + "getprop persist.sys.locale; "
+            + "fi";
+        return execPrivileged(ctx, cmd);
+    }
+
     public static ExecResult setVietnameseLocale(Context ctx) throws Exception {
         return setDeviceLocale(ctx, "vi-VN");
+    }
+
+    public static ExecResult ensureVietnameseLocale(Context ctx) throws Exception {
+        return ensureDeviceLocale(ctx, "vi-VN");
     }
 }

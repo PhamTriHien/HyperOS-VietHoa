@@ -1098,13 +1098,12 @@ public final class MainActivity extends Activity {
             if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
                 granted = ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
             }
-            VietHoaGuard.RestoreOutcome outcome =
-                VietHoaGuard.restoreIfNeeded(MainActivity.this, "guard_enabled", true);
+            VietHoaGuard.LiveStatus live = VietHoaGuard.inspectLiveState(MainActivity.this, false);
             final boolean exemptOk = granted;
             runOnUiThread(() -> {
                 refreshGuardCardAsync();
-                if (outcome == VietHoaGuard.RestoreOutcome.RESTORED) {
-                    showMessage("Đã bật chạy ngầm và tự động khôi phục lại Tiếng Việt.", false);
+                if (live.needsThemeRestore()) {
+                    showMessage("Đã bật chạy ngầm tự động giữ Việt hoá. Nhấn Áp dụng lại để khôi phục ngay.", false);
                 } else if (exemptOk) {
                     showMessage("Đã bật chạy ngầm tự động giữ Việt hoá và cấp quyền nền.", false);
                 } else {
@@ -1153,19 +1152,22 @@ public final class MainActivity extends Activity {
         }
         if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
             setBusy(true);
-            showMessage("Đang khôi phục giao diện Tiếng Việt...", false);
+            showMessage("Đang chuẩn bị áp dụng lại giao diện Tiếng Việt...", false);
             executor.execute(() -> {
-                VietHoaGuard.RestoreOutcome outcome =
-                    VietHoaGuard.restoreIfNeeded(MainActivity.this, "manual_card_restore", true);
+                String activeThemeId = VietHoaGuard.ensureThemeDataPresentViaAdb(MainActivity.this, themeId);
+                try {
+                    ThemeBridge.ensureVietnameseLocale(MainActivity.this);
+                } catch (Throwable ignored) {
+                }
+                ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
+                VietHoaGuard.recordApplyTriggered(MainActivity.this);
                 runOnUiThread(() -> {
                     setBusy(false);
-                    refreshGuardCardAsync();
-                    if (outcome == VietHoaGuard.RestoreOutcome.RESTORED
-                        || outcome == VietHoaGuard.RestoreOutcome.ALREADY_ACTIVE) {
-                        showMessage("Đã khôi phục lại giao diện Tiếng Việt thành công.", false);
+                    boolean launched = ThemeBridge.autoApplyTheme(MainActivity.this, activeThemeId);
+                    if (launched) {
+                        showMessage("Đang áp dụng lại giao diện Tiếng Việt...", false);
                     } else {
-                        VietHoaGuard.recordApplyTriggered(MainActivity.this);
-                        ThemeBridge.autoApplyTheme(MainActivity.this, themeId);
+                        showMessage("Không mở được ứng dụng Chủ đề để áp dụng lại.", true);
                     }
                 });
             });
@@ -1309,10 +1311,15 @@ public final class MainActivity extends Activity {
                 }
 
                 captureOriginalLocaleIfNeeded();
-                ThemeBridge.ExecResult locRes = ThemeBridge.setVietnameseLocale(MainActivity.this);
-                String locNote = locRes.exitCode == 0
-                    ? "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN)."
-                    : "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
+                ThemeBridge.ExecResult locRes = ThemeBridge.ensureVietnameseLocale(MainActivity.this);
+                String locNote;
+                if (locRes.exitCode == 0 && locRes.stdout != null && locRes.stdout.contains("LOCALE_ALREADY_SET")) {
+                    locNote = "\nNgôn ngữ hệ thống đang là Tiếng Việt (vi-VN).";
+                } else if (locRes.exitCode == 0) {
+                    locNote = "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN).";
+                } else {
+                    locNote = "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
+                }
 
                 ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
                 VietHoaGuard.onThemeInstalled(MainActivity.this, themeId);

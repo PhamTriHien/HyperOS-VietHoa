@@ -49,11 +49,10 @@ public final class VietHoaGuard {
     public static final int WATCHDOG_JOB_ID = 4210;
 
     private static final long WATCHDOG_INTERVAL_MS = 15L * 60L * 1000L;
-    private static final long BASE_COOLDOWN_MS = 45_000L;
-    private static final long ADB_POLL_TIMEOUT_MS = 12_000L;
-    private static final long DIRECT_POLL_TIMEOUT_MS = 10_000L;
-    private static final long POLL_STEP_MS = 1_000L;
-    private static final long APPLY_SETTLE_MS = 1_500L;
+    private static final long APPLY_GRACE_WINDOW_MS = 60_000L;
+    private static final long ADB_POLL_TIMEOUT_MS = 15_000L;
+    private static final long DIRECT_POLL_TIMEOUT_MS = 12_000L;
+    private static final long POLL_STEP_MS = 1_500L;
 
     private static final String THEME_RUNTIME_DIR = "/data/system/theme";
     private static final String[] CORE_THEME_PROBES = {
@@ -327,6 +326,14 @@ public final class VietHoaGuard {
         prefs(ctx).edit().putLong(KEY_LAST_APPLY_TRIGGER_MS, System.currentTimeMillis()).apply();
     }
 
+    public static boolean isWithinApplyGraceWindow(Context ctx) {
+        if (!isUserUnlocked(ctx)) {
+            return false;
+        }
+        long lastTrigger = prefs(ctx).getLong(KEY_LAST_APPLY_TRIGGER_MS, 0L);
+        return lastTrigger > 0L && (System.currentTimeMillis() - lastTrigger) < APPLY_GRACE_WINDOW_MS;
+    }
+
     public static boolean isPendingOnUnlock(Context ctx) {
         return isUserUnlocked(ctx) && prefs(ctx).getBoolean(KEY_PENDING_ON_UNLOCK, false);
     }
@@ -570,7 +577,7 @@ public final class VietHoaGuard {
 
     private static long computeBackoffMs(int failures) {
         if (failures <= 0) {
-            return BASE_COOLDOWN_MS;
+            return APPLY_GRACE_WINDOW_MS;
         }
         if (failures == 1) {
             return 2L * 60L * 1000L;
@@ -584,7 +591,7 @@ public final class VietHoaGuard {
     public static RestoreOutcome restoreIfNeeded(
         Context ctx,
         String reason,
-        boolean forceIgnoreCooldown
+        boolean ignoreFailureBackoff
     ) {
         Context appCtx = ctx.getApplicationContext();
         if (!isAutoKeepEnabled(appCtx)) {
@@ -594,11 +601,17 @@ public final class VietHoaGuard {
         if (!ThemeBridge.isSafeThemeId(themeId)) {
             return RestoreOutcome.SKIPPED_NO_THEME;
         }
+        if (isWithinApplyGraceWindow(appCtx)) {
+            return RestoreOutcome.SKIPPED_COOLDOWN;
+        }
         if (!RESTORING.compareAndSet(false, true)) {
             return RestoreOutcome.SKIPPED_BUSY;
         }
 
         try {
+            if (isWithinApplyGraceWindow(appCtx)) {
+                return RestoreOutcome.SKIPPED_COOLDOWN;
+            }
             LiveStatus before = inspectLiveState(appCtx, false);
             if (!before.needsAnyRestore()) {
                 markHealthyState(appCtx);
@@ -607,7 +620,7 @@ public final class VietHoaGuard {
 
             SharedPreferences sp = prefs(appCtx);
             long now = System.currentTimeMillis();
-            if (!forceIgnoreCooldown) {
+            if (!ignoreFailureBackoff) {
                 long lastTrigger = sp.getLong(KEY_LAST_APPLY_TRIGGER_MS, 0L);
                 int failCount = sp.getInt(KEY_CONSECUTIVE_FAILURES, 0);
                 long cooldown = computeBackoffMs(failCount);
@@ -636,7 +649,7 @@ public final class VietHoaGuard {
 
                 if (confirmed.needsLocaleRestore()) {
                     try {
-                        ThemeBridge.setVietnameseLocale(appCtx);
+                        ThemeBridge.ensureVietnameseLocale(appCtx);
                     } catch (Throwable ignored) {
                     }
                 }
@@ -645,9 +658,8 @@ public final class VietHoaGuard {
                     String activeThemeId = ensureThemeDataPresentViaAdb(appCtx, themeId);
                     recordApplyTriggered(appCtx);
                     boolean launched = ThemeBridge.autoApplyThemeViaAdb(appCtx, activeThemeId);
-                    if (launched && waitUntilOverlayActive(appCtx, true, ADB_POLL_TIMEOUT_MS)) {
-                        sleepQuietly(APPLY_SETTLE_MS);
-                        ThemeBridge.dismissThemeDetailIfForegroundViaAdb(appCtx);
+                    if (launched) {
+                        waitUntilOverlayActive(appCtx, false, ADB_POLL_TIMEOUT_MS);
                     }
                 }
             } else {
@@ -710,7 +722,7 @@ public final class VietHoaGuard {
         }
     }
 
-    private static String ensureThemeDataPresentViaAdb(Context ctx, String themeId) {
+    public static String ensureThemeDataPresentViaAdb(Context ctx, String themeId) {
         Boolean installed = ThemeBridge.isThemeInstalledOnDeviceViaAdb(ctx, themeId);
         if (Boolean.TRUE.equals(installed)) {
             return themeId;
