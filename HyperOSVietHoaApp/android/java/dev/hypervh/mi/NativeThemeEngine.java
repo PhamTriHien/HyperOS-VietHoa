@@ -9,30 +9,69 @@ public final class NativeThemeEngine {
 
     public static native String nativeInspectMtz(String mtzPath);
 
-    public static native String nativePrepareThemeData(
-        String mtzPath,
-        String stagingDir,
-        int targetPlatform,
-        String targetAdapter
-    );
-
     public static native boolean nativeVerifySha256(String path, String expectedHex);
 
-    public static native String nativeBuildInstallScript(String stagingDataDir, String stagingMtzPath);
+    public static native void nativeAdbSetDiscoveredPort(int port);
 
-    public static native String nativeBuildResetScript(
-        String currentThemeId,
-        String lastThemeId,
-        String mtzSha1
+    public static native String nativeAdbGetState();
+
+    public static native String nativeAdbProbeSession(String keyDir, int legacyCachedPort);
+
+    public static native String nativeAdbRequestUsbAuth(String keyDir);
+
+    public static native String nativeAdbExecSession(String keyDir, String command);
+
+    public static native String nativeAdbPairSession(String keyDir, int port, String pairingCode);
+
+    public static native boolean nativeIsSafeThemeId(String themeId);
+
+    public static native String nativeNormalizePrimaryLocale(String raw);
+
+    public static native String nativeFormatLocaleLabel(String tag);
+
+    public static native String nativeDetectFactoryLocale(String keyDir);
+
+    public static native String nativeSetDeviceLocale(String keyDir, String localeTag);
+
+    public static native boolean nativeGrantBackgroundExemptions(String keyDir, String pkg);
+
+    public static native void nativeGuardMigrateLegacy(String stateDir, String requestJson);
+
+    public static native String nativeGuardGetState(String stateDir);
+
+    public static native String nativeGuardResolveTargetThemeId(
+        String stateDir,
+        String bundledMtzPath
     );
 
-    public static native boolean nativeIsNewerVersion(String currentVersion, String latestTag);
+    public static native boolean nativeGuardSetAutoKeep(String stateDir, boolean enabled);
 
-    public static native String nativeFindExpectedSha256(String sumsText, String assetName);
+    public static native boolean nativeGuardOnThemeInstalled(String stateDir, String themeId);
 
-    public static native String nativeAdbProbe(String keyDir, String host, int port, boolean allowPrompt);
+    public static native void nativeGuardOnStockReset(String stateDir);
 
-    public static native String nativeAdbExec(String keyDir, String host, int port, String command);
+    public static native void nativeGuardRecordApplyTriggered(String stateDir);
 
-    public static native String nativeAdbPair(String keyDir, String host, int port, String pairingCode);
+    public static native String nativeGuardInspectLive(String requestJson);
+
+    public static native String nativeGuardPlanEvent(String stateDir, String action);
+
+    public static native String nativeGuardBeginRestore(String requestJson);
+
+    public static native String nativeGuardFinishDirectRestore(String requestJson);
+
+    public static native String nativeGuardPrepareImmediateRestore(String requestJson);
+
+    public static native String nativeInstallBundledTheme(String requestJson);
+
+    public static native String nativeResetToStock(String requestJson);
+
+    public static native void nativeUpdaterCleanCache(String updatesDir);
+
+    public static native String nativeUpdaterCheck(String currentVersion);
+
+    public static native String nativeUpdaterDownloadAndVerify(
+        String requestJson,
+        AppUpdater.ProgressListener listener
+    );
 }

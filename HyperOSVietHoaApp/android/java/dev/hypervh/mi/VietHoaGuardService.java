@@ -38,9 +38,7 @@ public final class VietHoaGuardService extends Service {
 
     private final LocalAdbManager.Listener adbObserver = state -> {
         if (state == LocalAdbManager.State.READY_TLS || state == LocalAdbManager.State.READY_TCP) {
-            if (!VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
-                scheduleCoalescedCheck("adb_connected", 3_000L, true);
-            }
+            dispatchEvent("adb_connected");
         }
     };
 
@@ -51,36 +49,26 @@ public final class VietHoaGuardService extends Service {
                 return;
             }
             String action = intent.getAction();
-            if (ACTION_CHECK_TIME_UP.equals(action)) {
-                if (isOrderedBroadcast()) {
-                    abortBroadcast();
-                }
-                if (!VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
-                    holdWakeLockBriefly();
-                    scheduleCoalescedCheck("check_time_up_early", 8_000L, true);
-                    scheduleFollowUpCheck("check_time_up_late", 22_000L, true);
-                }
-                return;
+            if (ACTION_CHECK_TIME_UP.equals(action) && isOrderedBroadcast()) {
+                abortBroadcast();
             }
-            if (VietHoaGuard.isWithinApplyGraceWindow(VietHoaGuardService.this)) {
-                return;
-            }
-            if (ACTION_THEME_CHANGED.equals(action)) {
-                scheduleCoalescedCheck("theme_changed", 4_000L, false);
-            } else if (Intent.ACTION_LOCALE_CHANGED.equals(action)) {
-                scheduleCoalescedCheck("locale_changed", 4_000L, false);
-            } else if (Intent.ACTION_CONFIGURATION_CHANGED.equals(action)) {
-                scheduleCoalescedCheck("config_changed", 5_000L, false);
-            } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
-                boolean urgent = VietHoaGuard.isPendingOnUnlock(VietHoaGuardService.this);
-                scheduleCoalescedCheck("user_present", urgent ? 1_000L : 2_000L, urgent);
-            } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                if (VietHoaGuard.isPendingOnUnlock(VietHoaGuardService.this)) {
-                    scheduleCoalescedCheck("screen_on_pending", 2_000L, false);
-                }
-            }
+            dispatchEvent(action);
         }
     };
+
+    private void dispatchEvent(String eventKey) {
+        VietHoaGuard.EventPlan plan = VietHoaGuard.planEvent(this, eventKey);
+        if (!plan.shouldRun) {
+            return;
+        }
+        if (plan.acquireWakeLock) {
+            holdWakeLockBriefly();
+        }
+        scheduleCoalescedCheck(plan.reason, plan.delayMs, plan.ignoreBackoff);
+        if (plan.followupDelayMs > 0L) {
+            scheduleFollowUpCheck(plan.followupReason, plan.followupDelayMs, plan.ignoreBackoff);
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -110,11 +98,11 @@ public final class VietHoaGuardService extends Service {
         VietHoaGuard.scheduleWatchdogJob(this);
 
         if (ACTION_FORCE_RESTORE.equals(action)) {
-            scheduleCoalescedCheck("force_restore", 0L, true);
+            dispatchEvent("force_restore");
         } else if (ACTION_CHECK_NOW.equals(action)) {
-            scheduleCoalescedCheck("check_now", 1_000L, false);
-        } else if (!VietHoaGuard.isWithinApplyGraceWindow(this)) {
-            scheduleCoalescedCheck("service_start", 3_000L, false);
+            dispatchEvent("check_now");
+        } else {
+            dispatchEvent("service_start");
         }
         return START_STICKY;
     }
@@ -207,16 +195,13 @@ public final class VietHoaGuardService extends Service {
     }
 
     private void runCheckAsync(String reason, boolean ignoreFailureBackoff) {
-        if (VietHoaGuard.isWithinApplyGraceWindow(this)) {
-            return;
-        }
         executor.execute(() -> {
+            if (!VietHoaGuard.isAutoKeepEnabled(VietHoaGuardService.this)) {
+                stopSelf();
+                return;
+            }
             PowerManager.WakeLock wakeLock = acquireShortWakeLock();
             try {
-                if (!VietHoaGuard.isAutoKeepEnabled(VietHoaGuardService.this)) {
-                    stopSelf();
-                    return;
-                }
                 VietHoaGuard.restoreIfNeeded(VietHoaGuardService.this, reason, ignoreFailureBackoff);
             } finally {
                 releaseQuietly(wakeLock);

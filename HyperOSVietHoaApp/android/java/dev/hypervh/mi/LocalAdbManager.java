@@ -1,7 +1,6 @@
 package dev.hypervh.mi;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
@@ -24,9 +23,7 @@ import org.json.JSONObject;
 public final class LocalAdbManager {
     public static final String SERVICE_CONNECT = "_adb-tls-connect._tcp.";
     public static final String SERVICE_PAIRING = "_adb-tls-pairing._tcp.";
-    public static final int DEFAULT_TCP_PORT = 5555;
-    private static final String LOOPBACK = "127.0.0.1";
-    private static final String PREFS = "local_adb_prefs";
+    private static final String LEGACY_PREFS = "local_adb_prefs";
     private static final String KEY_LAST_TLS_PORT = "last_tls_port";
 
     public enum State {
@@ -62,7 +59,6 @@ public final class LocalAdbManager {
     private final AtomicBoolean uiDiscoveryActive = new AtomicBoolean(false);
     private volatile State state = State.DISCONNECTED;
     private volatile int activePort = -1;
-    private volatile int discoveredTlsPort = -1;
     private volatile CountDownLatch discoveryLatch;
 
     private NsdManager nsdManager;
@@ -81,6 +77,16 @@ public final class LocalAdbManager {
         return new File(ctx.getApplicationContext().getFilesDir(), "adb_key");
     }
 
+    public static int getLegacyCachedTlsPort(Context ctx) {
+        try {
+            return ctx.getApplicationContext()
+                .getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_LAST_TLS_PORT, -1);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     public State getState() {
         return state;
     }
@@ -89,11 +95,23 @@ public final class LocalAdbManager {
         return activePort;
     }
 
-    public int getDiscoveredTlsPort() {
-        return discoveredTlsPort;
+    private static State parseState(String raw) {
+        if ("READY_TLS".equals(raw)) {
+            return State.READY_TLS;
+        }
+        if ("READY_TCP".equals(raw)) {
+            return State.READY_TCP;
+        }
+        if ("NEEDS_USB_AUTH".equals(raw)) {
+            return State.NEEDS_USB_AUTH;
+        }
+        if ("NEEDS_PAIRING".equals(raw)) {
+            return State.NEEDS_PAIRING;
+        }
+        return State.DISCONNECTED;
     }
 
-    private void setState(State newState, int port) {
+    private State syncState(State newState, int port) {
         boolean changed = (this.state != newState) || (this.activePort != port);
         this.state = newState;
         this.activePort = port;
@@ -104,6 +122,21 @@ public final class LocalAdbManager {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+        return newState;
+    }
+
+    private State syncFromJson(JSONObject obj) {
+        return syncState(
+            parseState(obj.optString("state", "DISCONNECTED")),
+            obj.optInt("active_port", -1)
+        );
+    }
+
+    public void syncFromRust() {
+        try {
+            syncFromJson(new JSONObject(NativeThemeEngine.nativeAdbGetState()));
+        } catch (Throwable ignored) {
         }
     }
 
@@ -233,83 +266,30 @@ public final class LocalAdbManager {
     }
 
     private State probeBlocking(Context appCtx) {
-        String keyDir = getKeyDir(appCtx).getAbsolutePath();
-        SharedPreferences prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int cachedTlsPort = prefs.getInt(KEY_LAST_TLS_PORT, -1);
-
-        boolean sawNeedsPairing = false;
-        int candidateTls = discoveredTlsPort > 0 ? discoveredTlsPort : cachedTlsPort;
-        if (candidateTls > 0) {
-            String status = probePort(keyDir, candidateTls, false);
-            if ("READY_TLS".equals(status)) {
-                prefs.edit().putInt(KEY_LAST_TLS_PORT, candidateTls).apply();
-                setState(State.READY_TLS, candidateTls);
-                return State.READY_TLS;
-            }
-            if ("NEED_PAIRING".equals(status)) {
-                sawNeedsPairing = true;
-            }
-            if (discoveredTlsPort > 0 && cachedTlsPort > 0 && discoveredTlsPort != cachedTlsPort) {
-                String status2 = probePort(keyDir, cachedTlsPort, false);
-                if ("READY_TLS".equals(status2)) {
-                    setState(State.READY_TLS, cachedTlsPort);
-                    return State.READY_TLS;
-                }
-                if ("NEED_PAIRING".equals(status2)) {
-                    sawNeedsPairing = true;
-                }
-            }
-        }
-
-        String tcpStatus = probePort(keyDir, DEFAULT_TCP_PORT, false);
-        if ("READY_TCP".equals(tcpStatus)) {
-            setState(State.READY_TCP, DEFAULT_TCP_PORT);
-            return State.READY_TCP;
-        }
-        if ("NEED_USB_AUTH".equals(tcpStatus)) {
-            setState(State.NEEDS_USB_AUTH, DEFAULT_TCP_PORT);
-            return State.NEEDS_USB_AUTH;
-        }
-
-        if (sawNeedsPairing) {
-            setState(State.NEEDS_PAIRING, candidateTls);
-            return State.NEEDS_PAIRING;
-        }
-
-        setState(State.DISCONNECTED, -1);
-        return State.DISCONNECTED;
-    }
-
-    private String probePort(String keyDir, int port, boolean allowPrompt) {
         try {
-            String raw = NativeThemeEngine.nativeAdbProbe(keyDir, LOOPBACK, port, allowPrompt);
-            JSONObject obj = new JSONObject(raw);
-            return obj.optString("status", "UNREACHABLE");
+            String raw = NativeThemeEngine.nativeAdbProbeSession(
+                getKeyDir(appCtx).getAbsolutePath(),
+                getLegacyCachedTlsPort(appCtx)
+            );
+            return syncFromJson(new JSONObject(raw));
         } catch (Throwable ignored) {
-            return "ERROR";
+            return syncState(State.DISCONNECTED, -1);
         }
     }
 
     public void requestUsbAuth(Context ctx, AuthCallback callback) {
         final Context appCtx = ctx.getApplicationContext();
         executor.execute(() -> {
-            String keyDir = getKeyDir(appCtx).getAbsolutePath();
             try {
-                String raw = NativeThemeEngine.nativeAdbProbe(keyDir, LOOPBACK, DEFAULT_TCP_PORT, true);
+                String raw = NativeThemeEngine.nativeAdbRequestUsbAuth(
+                    getKeyDir(appCtx).getAbsolutePath()
+                );
                 JSONObject obj = new JSONObject(raw);
-                String status = obj.optString("status", "UNREACHABLE");
-                if ("READY_TCP".equals(status)) {
-                    setState(State.READY_TCP, DEFAULT_TCP_PORT);
-                    callback.onResult(true, "Đã kết nối Gỡ lỗi USB thành công.");
-                    return;
-                }
-                if ("READY_TLS".equals(status)) {
-                    setState(State.READY_TLS, DEFAULT_TCP_PORT);
-                    callback.onResult(true, "Đã kết nối Gỡ lỗi không dây thành công.");
-                    return;
-                }
-                String err = obj.optString("error", "Chưa nhận được xác nhận từ hệ thống.");
-                callback.onResult(false, err);
+                syncFromJson(obj);
+                callback.onResult(
+                    obj.optBoolean("ok", false),
+                    obj.optString("message", "Chưa nhận được xác nhận từ hệ thống.")
+                );
             } catch (Throwable t) {
                 callback.onResult(false, t.getMessage() != null ? t.getMessage() : "Lỗi xác thực USB.");
             }
@@ -317,31 +297,16 @@ public final class LocalAdbManager {
     }
 
     public ThemeBridge.ExecResult exec(Context ctx, String command) throws Exception {
-        Context appCtx = ctx.getApplicationContext();
-        String keyDir = getKeyDir(appCtx).getAbsolutePath();
-        int port = activePort;
-        if (port <= 0 || (state != State.READY_TLS && state != State.READY_TCP)) {
-            State refreshed = probeWithDiscovery(appCtx, 2500L);
-            port = activePort;
-            if (refreshed != State.READY_TLS && refreshed != State.READY_TCP) {
-                throw new IllegalStateException("Chưa kết nối được Gỡ lỗi nội bộ.");
-            }
-        }
-
-        String raw = NativeThemeEngine.nativeAdbExec(keyDir, LOOPBACK, port, command);
+        String raw = NativeThemeEngine.nativeAdbExecSession(
+            getKeyDir(ctx.getApplicationContext()).getAbsolutePath(),
+            command
+        );
         JSONObject obj = new JSONObject(raw);
         if (!obj.optBoolean("ok", false)) {
-            // Port may have rotated; re-probe with short NSD burst once before failing.
-            State refreshed = probeWithDiscovery(appCtx, 2500L);
-            int retryPort = activePort;
-            if ((refreshed == State.READY_TLS || refreshed == State.READY_TCP) && retryPort > 0) {
-                raw = NativeThemeEngine.nativeAdbExec(keyDir, LOOPBACK, retryPort, command);
-                obj = new JSONObject(raw);
-            }
-            if (!obj.optBoolean("ok", false)) {
-                throw new IllegalStateException(obj.optString("error", "Thực thi lệnh thất bại."));
-            }
+            syncFromRust();
+            throw new IllegalStateException(obj.optString("error", "Thực thi lệnh thất bại."));
         }
+        syncFromJson(obj);
         return new ThemeBridge.ExecResult(
             obj.optInt("exit_code", 0),
             obj.optString("stdout", ""),
@@ -350,17 +315,33 @@ public final class LocalAdbManager {
     }
 
     public static PairResult pair(Context ctx, int port, String pairingCode) {
-        String keyDir = getKeyDir(ctx.getApplicationContext()).getAbsolutePath();
+        Context appCtx = ctx.getApplicationContext();
         try {
-            String raw = NativeThemeEngine.nativeAdbPair(keyDir, LOOPBACK, port, pairingCode);
+            String raw = NativeThemeEngine.nativeAdbPairSession(
+                getKeyDir(appCtx).getAbsolutePath(),
+                port,
+                pairingCode
+            );
             JSONObject obj = new JSONObject(raw);
             if (obj.optBoolean("ok", false)) {
-                getInstance().probeAsync(ctx.getApplicationContext());
+                getInstance().probeAsync(appCtx);
                 return new PairResult(true, "");
             }
             return new PairResult(false, obj.optString("error", "Ghép nối thất bại."));
         } catch (Throwable t) {
             return new PairResult(false, t.getMessage() != null ? t.getMessage() : "Lỗi ghép nối.");
+        }
+    }
+
+    private void onDiscoveredPort(Context appCtx, NsdServiceInfo serviceInfo, int port) {
+        trackedServiceInfo = serviceInfo;
+        NativeThemeEngine.nativeAdbSetDiscoveredPort(port);
+        CountDownLatch latch = discoveryLatch;
+        if (latch != null) {
+            latch.countDown();
+        }
+        if (uiDiscoveryActive.get()) {
+            probeAsync(appCtx);
         }
     }
 
@@ -404,7 +385,7 @@ public final class LocalAdbManager {
                 if (trackedServiceInfo != null
                     && serviceInfo.getServiceName() != null
                     && serviceInfo.getServiceName().equals(trackedServiceInfo.getServiceName())) {
-                    discoveredTlsPort = -1;
+                    NativeThemeEngine.nativeAdbSetDiscoveredPort(-1);
                     probeAsync(appCtx);
                 }
             }
@@ -426,21 +407,13 @@ public final class LocalAdbManager {
                 @Override
                 public void onServiceUpdated(NsdServiceInfo updated) {
                     if (isLocalAddress(updated.getHostAddresses()) && updated.getPort() > 0) {
-                        trackedServiceInfo = updated;
-                        discoveredTlsPort = updated.getPort();
-                        CountDownLatch latch = discoveryLatch;
-                        if (latch != null) {
-                            latch.countDown();
-                        }
-                        if (uiDiscoveryActive.get()) {
-                            probeAsync(appCtx);
-                        }
+                        onDiscoveredPort(appCtx, updated, updated.getPort());
                     }
                 }
 
                 @Override
                 public void onServiceLost() {
-                    discoveredTlsPort = -1;
+                    NativeThemeEngine.nativeAdbSetDiscoveredPort(-1);
                 }
 
                 @Override
@@ -466,15 +439,7 @@ public final class LocalAdbManager {
                 @Override
                 public void onServiceResolved(NsdServiceInfo resolved) {
                     if (isLocalAddress(resolved.getHost()) && resolved.getPort() > 0) {
-                        trackedServiceInfo = resolved;
-                        discoveredTlsPort = resolved.getPort();
-                        CountDownLatch latch = discoveryLatch;
-                        if (latch != null) {
-                            latch.countDown();
-                        }
-                        if (uiDiscoveryActive.get()) {
-                            probeAsync(appCtx);
-                        }
+                        onDiscoveredPort(appCtx, resolved, resolved.getPort());
                     }
                 }
             });

@@ -35,11 +35,11 @@ public final class VietHoaGuard {
     public static final String KEY_LAST_THEME_ID = "last_installed_theme_id";
     public static final String KEY_ORIGINAL_LOCALE = "original_device_locale";
 
-    private static final String KEY_AUTO_KEEP_ENABLED = "auto_keep_viethoa_enabled";
-    private static final String KEY_LAST_APPLY_TRIGGER_MS = "last_apply_trigger_ms";
-    private static final String KEY_LAST_AUTO_RESTORE_MS = "last_auto_restore_ms";
-    private static final String KEY_CONSECUTIVE_FAILURES = "auto_restore_fail_count";
-    private static final String KEY_PENDING_ON_UNLOCK = "auto_restore_pending_unlock";
+    private static final String LEGACY_AUTO_KEEP = "auto_keep_viethoa_enabled";
+    private static final String LEGACY_LAST_APPLY = "last_apply_trigger_ms";
+    private static final String LEGACY_LAST_RESTORE = "last_auto_restore_ms";
+    private static final String LEGACY_FAIL_COUNT = "auto_restore_fail_count";
+    private static final String LEGACY_PENDING_UNLOCK = "auto_restore_pending_unlock";
 
     public static final String ACTION_STATE_CHANGED = "dev.hypervh.mi.action.GUARD_STATE_CHANGED";
     public static final String CHANNEL_GUARD = "viethoa_guard_status";
@@ -49,34 +49,7 @@ public final class VietHoaGuard {
     public static final int WATCHDOG_JOB_ID = 4210;
 
     private static final long WATCHDOG_INTERVAL_MS = 15L * 60L * 1000L;
-    private static final long APPLY_GRACE_WINDOW_MS = 60_000L;
-    private static final long ADB_POLL_TIMEOUT_MS = 15_000L;
-    private static final long DIRECT_POLL_TIMEOUT_MS = 12_000L;
-    private static final long POLL_STEP_MS = 1_500L;
-
-    private static final String THEME_RUNTIME_DIR = "/data/system/theme";
-    private static final String[] CORE_THEME_PROBES = {
-        "com.android.settings",
-        "com.android.systemui",
-        "framework-res",
-        "framework-miui-res",
-        "com.miui.home"
-    };
-    private static final String[] CRITICAL_THEME_PROBES = {
-        "com.android.settings",
-        "com.android.systemui",
-        "framework-res"
-    };
-    private static final String[] THEME_DIR_MARKERS = {
-        "rights",
-        "fonts",
-        "compatibility-v12",
-        "ai_icon"
-    };
-    private static final String VIETNAMESE_CHARS =
-        "ăâđêôơưĂÂĐÊÔƠƯáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ";
-
-    private static final AtomicBoolean RESTORING = new AtomicBoolean(false);
+    private static final AtomicBoolean LEGACY_MIGRATED = new AtomicBoolean(false);
 
     public enum OverlayState {
         ACTIVE,
@@ -100,6 +73,7 @@ public final class VietHoaGuard {
         public final OverlayState overlayState;
         public final boolean localeVietnamese;
         public final String currentLocaleTag;
+        public final String currentLocaleLabel;
         public final String targetThemeId;
         public final boolean autoKeepEnabled;
         public final long lastAutoRestoreMs;
@@ -108,6 +82,7 @@ public final class VietHoaGuard {
             OverlayState overlayState,
             boolean localeVietnamese,
             String currentLocaleTag,
+            String currentLocaleLabel,
             String targetThemeId,
             boolean autoKeepEnabled,
             long lastAutoRestoreMs
@@ -115,6 +90,7 @@ public final class VietHoaGuard {
             this.overlayState = overlayState;
             this.localeVietnamese = localeVietnamese;
             this.currentLocaleTag = currentLocaleTag;
+            this.currentLocaleLabel = currentLocaleLabel;
             this.targetThemeId = targetThemeId;
             this.autoKeepEnabled = autoKeepEnabled;
             this.lastAutoRestoreMs = lastAutoRestoreMs;
@@ -131,13 +107,37 @@ public final class VietHoaGuard {
         public boolean needsLocaleRestore() {
             return !localeVietnamese;
         }
+    }
 
-        public boolean needsAnyRestore() {
-            return needsThemeRestore() || needsLocaleRestore();
+    public static final class EventPlan {
+        public final boolean shouldRun;
+        public final boolean acquireWakeLock;
+        public final long delayMs;
+        public final boolean ignoreBackoff;
+        public final String reason;
+        public final long followupDelayMs;
+        public final String followupReason;
+
+        public EventPlan(
+            boolean shouldRun,
+            boolean acquireWakeLock,
+            long delayMs,
+            boolean ignoreBackoff,
+            String reason,
+            long followupDelayMs,
+            String followupReason
+        ) {
+            this.shouldRun = shouldRun;
+            this.acquireWakeLock = acquireWakeLock;
+            this.delayMs = delayMs;
+            this.ignoreBackoff = ignoreBackoff;
+            this.reason = reason;
+            this.followupDelayMs = followupDelayMs;
+            this.followupReason = followupReason;
         }
 
-        public boolean isHealthy() {
-            return overlayState == OverlayState.ACTIVE && localeVietnamese;
+        static EventPlan noop() {
+            return new EventPlan(false, false, 0L, false, "", 0L, "");
         }
     }
 
@@ -152,10 +152,23 @@ public final class VietHoaGuard {
         }
     }
 
+    public static boolean isDeviceLocked(Context ctx) {
+        try {
+            KeyguardManager km = ctx.getSystemService(KeyguardManager.class);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static File getBaseDataDir(Context ctx) {
         Context appCtx = ctx.getApplicationContext();
         File extBase = appCtx.getExternalFilesDir(null);
         return extBase != null ? extBase : appCtx.getFilesDir();
+    }
+
+    public static File getGuardStateDir(Context ctx) {
+        return new File(ctx.getApplicationContext().getFilesDir(), "guard");
     }
 
     public static File getBundledMtzFile(Context ctx) {
@@ -164,6 +177,47 @@ public final class VietHoaGuard {
 
     public static File getStagingDir(Context ctx) {
         return new File(getBaseDataDir(ctx), "staging");
+    }
+
+    private static void ensureLegacyMigrated(Context ctx) {
+        if (!isUserUnlocked(ctx) || LEGACY_MIGRATED.get()) {
+            return;
+        }
+        if (!LEGACY_MIGRATED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            SharedPreferences sp = appCtx.getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE);
+            JSONObject req = new JSONObject();
+            req.put("last_installed_theme_id", sp.getString(KEY_LAST_THEME_ID, ""));
+            req.put("original_device_locale", sp.getString(KEY_ORIGINAL_LOCALE, ""));
+            req.put("auto_keep_enabled", sp.getBoolean(LEGACY_AUTO_KEEP, true));
+            req.put("last_apply_trigger_ms", sp.getLong(LEGACY_LAST_APPLY, 0L));
+            req.put("last_auto_restore_ms", sp.getLong(LEGACY_LAST_RESTORE, 0L));
+            req.put("consecutive_failures", sp.getInt(LEGACY_FAIL_COUNT, 0));
+            req.put("pending_on_unlock", sp.getBoolean(LEGACY_PENDING_UNLOCK, false));
+            NativeThemeEngine.nativeGuardMigrateLegacy(
+                getGuardStateDir(appCtx).getAbsolutePath(),
+                req.toString()
+            );
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static JSONObject readGuardStateJson(Context ctx) {
+        if (!isUserUnlocked(ctx)) {
+            return new JSONObject();
+        }
+        ensureLegacyMigrated(ctx);
+        try {
+            String raw = NativeThemeEngine.nativeGuardGetState(
+                getGuardStateDir(ctx).getAbsolutePath()
+            );
+            return new JSONObject(raw);
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
     }
 
     public static File ensureBundledMtzExtracted(Context ctx) throws Exception {
@@ -227,61 +281,39 @@ public final class VietHoaGuard {
         }
     }
 
-    private static SharedPreferences prefs(Context ctx) {
-        return ctx.getApplicationContext().getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE);
+    public static String getLastInstalledThemeId(Context ctx) {
+        return readGuardStateJson(ctx).optString("last_installed_theme_id", "").trim();
     }
 
-    public static String getLastInstalledThemeId(Context ctx) {
-        if (!isUserUnlocked(ctx)) {
-            return "";
-        }
-        return prefs(ctx).getString(KEY_LAST_THEME_ID, "").trim();
+    public static String getOriginalLocale(Context ctx) {
+        return readGuardStateJson(ctx).optString("original_device_locale", "").trim();
     }
 
     public static String resolveTargetThemeId(Context ctx) {
-        String stored = getLastInstalledThemeId(ctx);
-        if (ThemeBridge.isSafeThemeId(stored)) {
-            return stored;
+        if (!isUserUnlocked(ctx)) {
+            return "";
         }
-        try {
-            File mtz = getBundledMtzFile(ctx);
-            if (mtz.isFile() && mtz.length() > 0) {
-                String json = NativeThemeEngine.nativeInspectMtz(mtz.getAbsolutePath());
-                JSONObject obj = new JSONObject(json);
-                if (obj.optBoolean("ok", false)) {
-                    String id = obj.optString("theme_id", "").trim();
-                    if (ThemeBridge.isSafeThemeId(id)) {
-                        return id;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return "";
+        ensureLegacyMigrated(ctx);
+        String id = NativeThemeEngine.nativeGuardResolveTargetThemeId(
+            getGuardStateDir(ctx).getAbsolutePath(),
+            getBundledMtzFile(ctx).getAbsolutePath()
+        );
+        return id != null ? id.trim() : "";
     }
 
     public static boolean isAutoKeepEnabled(Context ctx) {
-        if (!isUserUnlocked(ctx)) {
-            return false;
-        }
-        SharedPreferences sp = prefs(ctx);
-        String themeId = sp.getString(KEY_LAST_THEME_ID, "").trim();
-        if (!ThemeBridge.isSafeThemeId(themeId)) {
-            return false;
-        }
-        return sp.getBoolean(KEY_AUTO_KEEP_ENABLED, true);
+        return readGuardStateJson(ctx).optBoolean("effective_auto_keep", false);
     }
 
     public static void setAutoKeepEnabled(Context ctx, boolean enabled) {
         if (!isUserUnlocked(ctx)) {
             return;
         }
-        SharedPreferences.Editor ed = prefs(ctx).edit().putBoolean(KEY_AUTO_KEEP_ENABLED, enabled);
-        if (!enabled) {
-            ed.putBoolean(KEY_PENDING_ON_UNLOCK, false);
-            ed.putInt(KEY_CONSECUTIVE_FAILURES, 0);
-        }
-        ed.apply();
+        ensureLegacyMigrated(ctx);
+        NativeThemeEngine.nativeGuardSetAutoKeep(
+            getGuardStateDir(ctx).getAbsolutePath(),
+            enabled
+        );
         syncRuntime(ctx);
         notifyStateChanged(ctx);
     }
@@ -290,14 +322,11 @@ public final class VietHoaGuard {
         if (!isUserUnlocked(ctx) || !ThemeBridge.isSafeThemeId(themeId)) {
             return;
         }
-        long now = System.currentTimeMillis();
-        prefs(ctx).edit()
-            .putString(KEY_LAST_THEME_ID, themeId.trim())
-            .putBoolean(KEY_AUTO_KEEP_ENABLED, true)
-            .putLong(KEY_LAST_APPLY_TRIGGER_MS, now)
-            .putInt(KEY_CONSECUTIVE_FAILURES, 0)
-            .putBoolean(KEY_PENDING_ON_UNLOCK, false)
-            .apply();
+        ensureLegacyMigrated(ctx);
+        NativeThemeEngine.nativeGuardOnThemeInstalled(
+            getGuardStateDir(ctx).getAbsolutePath(),
+            themeId
+        );
         dismissAlertNotification(ctx);
         syncRuntime(ctx);
         notifyStateChanged(ctx);
@@ -307,13 +336,8 @@ public final class VietHoaGuard {
         if (!isUserUnlocked(ctx)) {
             return;
         }
-        prefs(ctx).edit()
-            .remove(KEY_LAST_THEME_ID)
-            .putBoolean(KEY_AUTO_KEEP_ENABLED, false)
-            .putInt(KEY_CONSECUTIVE_FAILURES, 0)
-            .putBoolean(KEY_PENDING_ON_UNLOCK, false)
-            .remove(KEY_LAST_AUTO_RESTORE_MS)
-            .apply();
+        ensureLegacyMigrated(ctx);
+        NativeThemeEngine.nativeGuardOnStockReset(getGuardStateDir(ctx).getAbsolutePath());
         dismissAlertNotification(ctx);
         stopRuntime(ctx);
         notifyStateChanged(ctx);
@@ -323,26 +347,12 @@ public final class VietHoaGuard {
         if (!isUserUnlocked(ctx)) {
             return;
         }
-        prefs(ctx).edit().putLong(KEY_LAST_APPLY_TRIGGER_MS, System.currentTimeMillis()).apply();
-    }
-
-    public static boolean isWithinApplyGraceWindow(Context ctx) {
-        if (!isUserUnlocked(ctx)) {
-            return false;
-        }
-        long lastTrigger = prefs(ctx).getLong(KEY_LAST_APPLY_TRIGGER_MS, 0L);
-        return lastTrigger > 0L && (System.currentTimeMillis() - lastTrigger) < APPLY_GRACE_WINDOW_MS;
-    }
-
-    public static boolean isPendingOnUnlock(Context ctx) {
-        return isUserUnlocked(ctx) && prefs(ctx).getBoolean(KEY_PENDING_ON_UNLOCK, false);
+        ensureLegacyMigrated(ctx);
+        NativeThemeEngine.nativeGuardRecordApplyTriggered(getGuardStateDir(ctx).getAbsolutePath());
     }
 
     public static long getLastAutoRestoreMs(Context ctx) {
-        if (!isUserUnlocked(ctx)) {
-            return 0L;
-        }
-        return prefs(ctx).getLong(KEY_LAST_AUTO_RESTORE_MS, 0L);
+        return readGuardStateJson(ctx).optLong("last_auto_restore_ms", 0L);
     }
 
     public static String formatClockTime(long epochMs) {
@@ -350,6 +360,213 @@ public final class VietHoaGuard {
             return "";
         }
         return new SimpleDateFormat("HH:mm dd/MM", Locale.getDefault()).format(new Date(epochMs));
+    }
+
+    private static String readSystemLocaleHint(Context ctx) {
+        try {
+            LocaleList locales = ctx.getResources().getConfiguration().getLocales();
+            if (locales != null && !locales.isEmpty()) {
+                Locale primary = locales.get(0);
+                if (primary != null) {
+                    return primary.toLanguageTag();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Locale def = Locale.getDefault();
+        return def != null ? def.toLanguageTag() : "";
+    }
+
+    private static String readSettingsLabelHint(Context ctx) {
+        try {
+            Resources res = ctx.getPackageManager().getResourcesForApplication("com.android.settings");
+            int id = res.getIdentifier("Sound_Settings", "string", "com.android.settings");
+            if (id != 0) {
+                String value = res.getString(id);
+                if (value != null) {
+                    return value;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private static OverlayState parseOverlayState(String raw) {
+        if ("ACTIVE".equals(raw)) {
+            return OverlayState.ACTIVE;
+        }
+        if ("LOST".equals(raw)) {
+            return OverlayState.LOST;
+        }
+        return OverlayState.UNKNOWN;
+    }
+
+    private static RestoreOutcome parseOutcome(String raw) {
+        try {
+            return RestoreOutcome.valueOf(raw);
+        } catch (Throwable ignored) {
+            return RestoreOutcome.NEEDS_USER_TAP;
+        }
+    }
+
+    public static LiveStatus inspectLiveState(Context ctx, boolean allowAdbFallback) {
+        Context appCtx = ctx.getApplicationContext();
+        ensureLegacyMigrated(appCtx);
+        try {
+            JSONObject req = new JSONObject();
+            req.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
+            req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+            req.put("allow_adb_fallback", allowAdbFallback);
+            req.put("system_locale_hint", readSystemLocaleHint(appCtx));
+            req.put("settings_label_hint", readSettingsLabelHint(appCtx));
+            JSONObject obj = new JSONObject(NativeThemeEngine.nativeGuardInspectLive(req.toString()));
+            String tag = obj.optString("current_locale_tag", "");
+            return new LiveStatus(
+                parseOverlayState(obj.optString("overlay_state", "UNKNOWN")),
+                obj.optBoolean("locale_vietnamese", false),
+                tag,
+                obj.optString("current_locale_label", tag),
+                obj.optString("target_theme_id", ""),
+                obj.optBoolean("auto_keep_enabled", false),
+                obj.optLong("last_auto_restore_ms", 0L)
+            );
+        } catch (Throwable ignored) {
+            return new LiveStatus(OverlayState.UNKNOWN, true, "", "", "", false, 0L);
+        }
+    }
+
+    public static EventPlan planEvent(Context ctx, String action) {
+        if (!isUserUnlocked(ctx) || action == null) {
+            return EventPlan.noop();
+        }
+        ensureLegacyMigrated(ctx);
+        try {
+            String raw = NativeThemeEngine.nativeGuardPlanEvent(
+                getGuardStateDir(ctx).getAbsolutePath(),
+                action
+            );
+            JSONObject obj = new JSONObject(raw);
+            return new EventPlan(
+                obj.optBoolean("should_run", false),
+                obj.optBoolean("acquire_wakelock", false),
+                obj.optLong("delay_ms", 0L),
+                obj.optBoolean("ignore_backoff", false),
+                obj.optString("reason", ""),
+                obj.optLong("followup_delay_ms", 0L),
+                obj.optString("followup_reason", "")
+            );
+        } catch (Throwable ignored) {
+            return EventPlan.noop();
+        }
+    }
+
+    public static String prepareImmediateRestore(Context ctx, String themeId) {
+        Context appCtx = ctx.getApplicationContext();
+        ensureLegacyMigrated(appCtx);
+        try {
+            File mtz = ensureBundledMtzExtracted(appCtx);
+            JSONObject req = new JSONObject();
+            req.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
+            req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+            req.put("package_name", appCtx.getPackageName());
+            req.put("bundled_mtz_path", mtz.getAbsolutePath());
+            req.put("staging_dir", getStagingDir(appCtx).getAbsolutePath());
+            req.put("theme_id", themeId);
+            req.put("sdk_int", Build.VERSION.SDK_INT);
+            JSONObject res = new JSONObject(
+                NativeThemeEngine.nativeGuardPrepareImmediateRestore(req.toString())
+            );
+            String resolved = res.optString("theme_id", themeId);
+            return ThemeBridge.isSafeThemeId(resolved) ? resolved : themeId;
+        } catch (Throwable ignored) {
+            recordApplyTriggered(appCtx);
+            return themeId;
+        }
+    }
+
+    public static RestoreOutcome restoreIfNeeded(
+        Context ctx,
+        String reason,
+        boolean ignoreFailureBackoff
+    ) {
+        Context appCtx = ctx.getApplicationContext();
+        if (!isAutoKeepEnabled(appCtx)) {
+            return RestoreOutcome.SKIPPED_DISABLED;
+        }
+        ensureLegacyMigrated(appCtx);
+
+        LocalAdbManager adb = LocalAdbManager.getInstance();
+        LocalAdbManager.State st = adb.getState();
+        if (st != LocalAdbManager.State.READY_TLS && st != LocalAdbManager.State.READY_TCP) {
+            adb.probeWithDiscovery(appCtx, 2500L);
+        }
+
+        String targetThemeId = resolveTargetThemeId(appCtx);
+        String resolvedAct = ThemeBridge.resolveLocalThemeActivityName(appCtx, targetThemeId);
+        String sysLocale = readSystemLocaleHint(appCtx);
+        String settingsLabel = readSettingsLabelHint(appCtx);
+        boolean locked = isDeviceLocked(appCtx);
+
+        try {
+            JSONObject req = new JSONObject();
+            req.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
+            req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+            req.put("package_name", appCtx.getPackageName());
+            req.put("bundled_mtz_path", getBundledMtzFile(appCtx).getAbsolutePath());
+            req.put("staging_dir", getStagingDir(appCtx).getAbsolutePath());
+            req.put("sdk_int", Build.VERSION.SDK_INT);
+            req.put("legacy_adb_port", LocalAdbManager.getLegacyCachedTlsPort(appCtx));
+            req.put("resolved_activity", resolvedAct);
+            req.put("system_locale_hint", sysLocale);
+            req.put("settings_label_hint", settingsLabel);
+            req.put("device_locked", locked);
+            req.put("ignore_failure_backoff", ignoreFailureBackoff);
+
+            JSONObject step = new JSONObject(NativeThemeEngine.nativeGuardBeginRestore(req.toString()));
+            adb.syncFromRust();
+
+            if ("NEED_DIRECT_APPLY".equals(step.optString("outcome", ""))) {
+                String applyThemeId = step.optString("theme_id", targetThemeId);
+                boolean launched = false;
+                try {
+                    launched = ThemeBridge.autoApplyTheme(appCtx, applyThemeId);
+                } catch (Throwable ignored) {
+                } finally {
+                    JSONObject finishReq = new JSONObject();
+                    finishReq.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
+                    finishReq.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+                    finishReq.put("theme_id", applyThemeId);
+                    finishReq.put("launched", launched);
+                    finishReq.put("device_locked", isDeviceLocked(appCtx));
+                    finishReq.put("system_locale_hint", readSystemLocaleHint(appCtx));
+                    finishReq.put("settings_label_hint", readSettingsLabelHint(appCtx));
+                    step = new JSONObject(
+                        NativeThemeEngine.nativeGuardFinishDirectRestore(finishReq.toString())
+                    );
+                }
+            }
+
+            if (step.optBoolean("dismiss_alert", false)) {
+                dismissAlertNotification(appCtx);
+            }
+            if (step.optBoolean("show_alert", false)) {
+                showRestoreNeededNotification(
+                    appCtx,
+                    step.optBoolean("locale_also_lost", false),
+                    step.optBoolean("adb_ready", false)
+                );
+            }
+            if (step.optBoolean("update_guard_notif", false)) {
+                updateGuardServiceNotification(appCtx);
+            }
+            if (step.optBoolean("notify_state_changed", false)) {
+                notifyStateChanged(appCtx);
+            }
+            return parseOutcome(step.optString("outcome", "NEEDS_USER_TAP"));
+        } catch (Throwable ignored) {
+            return RestoreOutcome.NEEDS_USER_TAP;
+        }
     }
 
     public static void ensureNotificationChannels(Context ctx) {
@@ -416,7 +633,6 @@ public final class VietHoaGuard {
             }
             return true;
         } catch (Throwable ignored) {
-            // Android 15+ may block background FGS start until user interaction; JobScheduler keeps running.
             return false;
         }
     }
@@ -424,10 +640,7 @@ public final class VietHoaGuard {
     public static void scheduleWatchdogJob(Context ctx) {
         Context appCtx = ctx.getApplicationContext();
         JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
-        if (scheduler == null) {
-            return;
-        }
-        if (scheduler.getPendingJob(WATCHDOG_JOB_ID) != null) {
+        if (scheduler == null || scheduler.getPendingJob(WATCHDOG_JOB_ID) != null) {
             return;
         }
         ComponentName component = new ComponentName(appCtx, VietHoaGuardJobService.class);
@@ -450,342 +663,6 @@ public final class VietHoaGuard {
             scheduler.cancel(WATCHDOG_JOB_ID);
         } catch (Throwable ignored) {
         }
-    }
-
-    public static LiveStatus inspectLiveState(Context ctx, boolean allowAdbFallback) {
-        Context appCtx = ctx.getApplicationContext();
-        String themeId = getLastInstalledThemeId(appCtx);
-        boolean enabled = isAutoKeepEnabled(appCtx);
-        long lastRestore = getLastAutoRestoreMs(appCtx);
-
-        OverlayState overlay = detectOverlayState(appCtx, allowAdbFallback);
-        String localeTag = detectCurrentLocaleTag(appCtx, allowAdbFallback);
-        boolean localeVi = localeTag.toLowerCase(Locale.ROOT).startsWith("vi");
-
-        return new LiveStatus(overlay, localeVi, localeTag, themeId, enabled, lastRestore);
-    }
-
-    private static OverlayState detectOverlayState(Context ctx, boolean allowAdbFallback) {
-        File themeDir = new File(THEME_RUNTIME_DIR);
-        int presentCount = 0;
-        boolean hasCritical = false;
-        for (String probe : CORE_THEME_PROBES) {
-            File f = new File(themeDir, probe);
-            if (f.isFile() && f.length() > 0L) {
-                presentCount++;
-                if (isCriticalProbe(probe)) {
-                    hasCritical = true;
-                }
-            }
-        }
-        if (presentCount >= 2 || (presentCount == 1 && hasCritical)) {
-            return OverlayState.ACTIVE;
-        }
-
-        boolean dirAccessible = presentCount > 0 || isThemeDirAccessible(themeDir);
-        if (dirAccessible) {
-            return OverlayState.LOST;
-        }
-
-        if (allowAdbFallback) {
-            Boolean adbActive = ThemeBridge.isThemeOverlayActiveViaAdb(ctx);
-            if (adbActive != null) {
-                return adbActive ? OverlayState.ACTIVE : OverlayState.LOST;
-            }
-        }
-
-        return detectOverlayBySettingsResource(ctx);
-    }
-
-    private static boolean isCriticalProbe(String name) {
-        for (String c : CRITICAL_THEME_PROBES) {
-            if (c.equals(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isThemeDirAccessible(File themeDir) {
-        if (!themeDir.isDirectory()) {
-            return false;
-        }
-        for (String marker : THEME_DIR_MARKERS) {
-            if (new File(themeDir, marker).exists()) {
-                return true;
-            }
-        }
-        String[] entries = themeDir.list();
-        return entries != null;
-    }
-
-    private static OverlayState detectOverlayBySettingsResource(Context ctx) {
-        try {
-            Resources res = ctx.getPackageManager().getResourcesForApplication("com.android.settings");
-            int id = res.getIdentifier("Sound_Settings", "string", "com.android.settings");
-            if (id != 0) {
-                String value = res.getString(id);
-                if (value != null && !value.trim().isEmpty()) {
-                    return containsVietnameseDiacritic(value)
-                        ? OverlayState.ACTIVE
-                        : OverlayState.LOST;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return OverlayState.UNKNOWN;
-    }
-
-    private static boolean containsVietnameseDiacritic(String text) {
-        for (int i = 0; i < text.length(); i++) {
-            if (VIETNAMESE_CHARS.indexOf(text.charAt(i)) >= 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static String detectCurrentLocaleTag(Context ctx, boolean allowAdbFallback) {
-        if (allowAdbFallback && ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
-            String adbLocale = ThemeBridge.detectCurrentLocale(ctx);
-            if (!adbLocale.isEmpty()) {
-                return adbLocale;
-            }
-        }
-        try {
-            LocaleList locales = ctx.getResources().getConfiguration().getLocales();
-            if (locales != null && !locales.isEmpty()) {
-                Locale primary = locales.get(0);
-                if (primary != null) {
-                    return primary.toLanguageTag();
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        Locale def = Locale.getDefault();
-        return def != null ? def.toLanguageTag() : "";
-    }
-
-    public static boolean isDeviceLocked(Context ctx) {
-        try {
-            KeyguardManager km = ctx.getSystemService(KeyguardManager.class);
-            return km != null && km.isKeyguardLocked();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private static long computeBackoffMs(int failures) {
-        if (failures <= 0) {
-            return APPLY_GRACE_WINDOW_MS;
-        }
-        if (failures == 1) {
-            return 2L * 60L * 1000L;
-        }
-        if (failures == 2) {
-            return 5L * 60L * 1000L;
-        }
-        return 15L * 60L * 1000L;
-    }
-
-    public static RestoreOutcome restoreIfNeeded(
-        Context ctx,
-        String reason,
-        boolean ignoreFailureBackoff
-    ) {
-        Context appCtx = ctx.getApplicationContext();
-        if (!isAutoKeepEnabled(appCtx)) {
-            return RestoreOutcome.SKIPPED_DISABLED;
-        }
-        String themeId = resolveTargetThemeId(appCtx);
-        if (!ThemeBridge.isSafeThemeId(themeId)) {
-            return RestoreOutcome.SKIPPED_NO_THEME;
-        }
-        if (isWithinApplyGraceWindow(appCtx)) {
-            return RestoreOutcome.SKIPPED_COOLDOWN;
-        }
-        if (!RESTORING.compareAndSet(false, true)) {
-            return RestoreOutcome.SKIPPED_BUSY;
-        }
-
-        try {
-            if (isWithinApplyGraceWindow(appCtx)) {
-                return RestoreOutcome.SKIPPED_COOLDOWN;
-            }
-            LiveStatus before = inspectLiveState(appCtx, false);
-            if (!before.needsAnyRestore()) {
-                markHealthyState(appCtx);
-                return RestoreOutcome.ALREADY_ACTIVE;
-            }
-
-            SharedPreferences sp = prefs(appCtx);
-            long now = System.currentTimeMillis();
-            if (!ignoreFailureBackoff) {
-                long lastTrigger = sp.getLong(KEY_LAST_APPLY_TRIGGER_MS, 0L);
-                int failCount = sp.getInt(KEY_CONSECUTIVE_FAILURES, 0);
-                long cooldown = computeBackoffMs(failCount);
-                if (now - lastTrigger < cooldown) {
-                    return RestoreOutcome.SKIPPED_COOLDOWN;
-                }
-            }
-
-            boolean locked = isDeviceLocked(appCtx);
-            LocalAdbManager adb = LocalAdbManager.getInstance();
-            LocalAdbManager.State adbState = adb.getState();
-            if (adbState != LocalAdbManager.State.READY_TLS
-                && adbState != LocalAdbManager.State.READY_TCP) {
-                adbState = adb.probeWithDiscovery(appCtx, 2500L);
-            }
-            boolean adbReady = adbState == LocalAdbManager.State.READY_TLS
-                || adbState == LocalAdbManager.State.READY_TCP;
-
-            if (adbReady) {
-                LiveStatus confirmed = inspectLiveState(appCtx, true);
-                if (!confirmed.needsAnyRestore()) {
-                    markHealthyState(appCtx);
-                    return RestoreOutcome.ALREADY_ACTIVE;
-                }
-                ThemeBridge.grantBackgroundGuardExemptions(appCtx);
-
-                if (confirmed.needsLocaleRestore()) {
-                    try {
-                        ThemeBridge.ensureVietnameseLocale(appCtx);
-                    } catch (Throwable ignored) {
-                    }
-                }
-
-                if (confirmed.needsThemeRestore()) {
-                    String activeThemeId = ensureThemeDataPresentViaAdb(appCtx, themeId);
-                    recordApplyTriggered(appCtx);
-                    boolean launched = ThemeBridge.autoApplyThemeViaAdb(appCtx, activeThemeId);
-                    if (launched) {
-                        waitUntilOverlayActive(appCtx, false, ADB_POLL_TIMEOUT_MS);
-                    }
-                }
-            } else {
-                if (before.needsThemeRestore()) {
-                    if (locked) {
-                        sp.edit().putBoolean(KEY_PENDING_ON_UNLOCK, true).apply();
-                        showRestoreNeededNotification(appCtx, before.needsLocaleRestore(), false);
-                        notifyStateChanged(appCtx);
-                        return RestoreOutcome.DEFERRED_LOCKED;
-                    }
-                    recordApplyTriggered(appCtx);
-                    boolean launched = false;
-                    try {
-                        launched = ThemeBridge.autoApplyTheme(appCtx, themeId);
-                    } catch (Throwable ignored) {
-                    }
-                    if (launched) {
-                        waitUntilOverlayActive(appCtx, false, DIRECT_POLL_TIMEOUT_MS);
-                    }
-                }
-            }
-
-            LiveStatus after = inspectLiveState(appCtx, adbReady);
-            if (!after.needsThemeRestore()) {
-                long doneAt = System.currentTimeMillis();
-                sp.edit()
-                    .putLong(KEY_LAST_AUTO_RESTORE_MS, doneAt)
-                    .putInt(KEY_CONSECUTIVE_FAILURES, 0)
-                    .putBoolean(KEY_PENDING_ON_UNLOCK, false)
-                    .apply();
-                if (!after.needsLocaleRestore()) {
-                    dismissAlertNotification(appCtx);
-                    updateGuardServiceNotification(appCtx);
-                    notifyStateChanged(appCtx);
-                    return RestoreOutcome.RESTORED;
-                }
-                showRestoreNeededNotification(appCtx, true, adbReady);
-                updateGuardServiceNotification(appCtx);
-                notifyStateChanged(appCtx);
-                return RestoreOutcome.PARTIAL_LOCALE_PENDING;
-            }
-
-            if (locked) {
-                sp.edit().putBoolean(KEY_PENDING_ON_UNLOCK, true).apply();
-                showRestoreNeededNotification(appCtx, after.needsLocaleRestore(), adbReady);
-                notifyStateChanged(appCtx);
-                return RestoreOutcome.DEFERRED_LOCKED;
-            }
-
-            int nextFails = sp.getInt(KEY_CONSECUTIVE_FAILURES, 0) + 1;
-            sp.edit()
-                .putInt(KEY_CONSECUTIVE_FAILURES, nextFails)
-                .putBoolean(KEY_PENDING_ON_UNLOCK, true)
-                .apply();
-            showRestoreNeededNotification(appCtx, after.needsLocaleRestore(), adbReady);
-            notifyStateChanged(appCtx);
-            return RestoreOutcome.NEEDS_USER_TAP;
-        } finally {
-            RESTORING.set(false);
-        }
-    }
-
-    public static String ensureThemeDataPresentViaAdb(Context ctx, String themeId) {
-        Boolean installed = ThemeBridge.isThemeInstalledOnDeviceViaAdb(ctx, themeId);
-        if (Boolean.TRUE.equals(installed)) {
-            return themeId;
-        }
-        try {
-            File mtz = ensureBundledMtzExtracted(ctx);
-            ThemeBridge.DeviceThemeProfile profile = ThemeBridge.detectDeviceThemeProfile(ctx);
-            String prepJson = NativeThemeEngine.nativePrepareThemeData(
-                mtz.getAbsolutePath(),
-                getStagingDir(ctx).getAbsolutePath(),
-                profile.platform,
-                profile.adapterVersion
-            );
-            JSONObject prep = new JSONObject(prepJson);
-            if (!prep.optBoolean("ok", false)) {
-                return themeId;
-            }
-            String preparedId = prep.optString("theme_id", themeId).trim();
-            String dataPath = prep.getString("staging_data_dir");
-            String script = NativeThemeEngine.nativeBuildInstallScript(dataPath, mtz.getAbsolutePath());
-            ThemeBridge.ExecResult res = ThemeBridge.execPrivileged(ctx, script);
-            if (res.exitCode == 0 && res.stdout != null && res.stdout.contains("INSTALL_OK")) {
-                if (ThemeBridge.isSafeThemeId(preparedId)) {
-                    prefs(ctx).edit().putString(KEY_LAST_THEME_ID, preparedId).apply();
-                    return preparedId;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return themeId;
-    }
-
-    private static boolean waitUntilOverlayActive(Context ctx, boolean allowAdbFallback, long timeoutMs) {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            sleepQuietly(POLL_STEP_MS);
-            if (detectOverlayState(ctx, allowAdbFallback) == OverlayState.ACTIVE) {
-                return true;
-            }
-        }
-        return detectOverlayState(ctx, allowAdbFallback) == OverlayState.ACTIVE;
-    }
-
-    private static void sleepQuietly(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private static void markHealthyState(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        boolean dirty = sp.getInt(KEY_CONSECUTIVE_FAILURES, 0) != 0
-            || sp.getBoolean(KEY_PENDING_ON_UNLOCK, false);
-        if (dirty) {
-            sp.edit()
-                .putInt(KEY_CONSECUTIVE_FAILURES, 0)
-                .putBoolean(KEY_PENDING_ON_UNLOCK, false)
-                .apply();
-        }
-        dismissAlertNotification(ctx);
-        notifyStateChanged(ctx);
     }
 
     public static Notification buildGuardNotification(Context ctx) {
@@ -844,12 +721,9 @@ public final class VietHoaGuard {
         );
 
         String title = "Việt hoá vừa bị mất hiệu lực";
-        String text;
-        if (localeAlsoLost && !adbReady) {
-            text = "Nhấn để áp dụng lại giao diện Tiếng Việt (bật Gỡ lỗi nếu cần đặt lại ngôn ngữ vi-VN).";
-        } else {
-            text = "Nhấn để tự động áp dụng lại giao diện Tiếng Việt ngay.";
-        }
+        String text = (localeAlsoLost && !adbReady)
+            ? "Nhấn để áp dụng lại giao diện Tiếng Việt (bật Gỡ lỗi nếu cần đặt lại ngôn ngữ vi-VN)."
+            : "Nhấn để tự động áp dụng lại giao diện Tiếng Việt ngay.";
 
         Notification.Action applyAction = new Notification.Action.Builder(
             (Icon) null,

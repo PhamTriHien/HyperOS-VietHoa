@@ -42,7 +42,7 @@ Mỗi GitHub Release `vX.Y.Z` đính kèm:
 
 - `mtz_tool.py` — Giải nén, kiểm tra (`audit`) và đóng gói (`.mtz`) giữ nguyên kiểu nén và XML.
 - `build_stock_vh.py` — Pipeline trích xuất APK hệ thống (`aapt2`), giải quyết chuỗi 4 tầng và đóng gói `HyperOS_Stock_Full_VH.mtz`.
-- `HyperOSVietHoaApp/` — Ứng dụng Android Rust (`arm64-v8a`, chuẩn căn trang `16 KB`, tích hợp ADB/Wireless Debugging thuần Rust, không phụ thuộc JAR bên ngoài, build trực tiếp bằng `scripts/build-android.ps1` không cần Gradle).
+- `HyperOSVietHoaApp/` — Ứng dụng Android lõi **Rust thuần** (`arm64-v8a`, chuẩn căn trang `16 KB`, toàn bộ logic cài đặt/khôi phục giao diện, chạy ngầm giữ Việt hoá, kiểm tra trạng thái, phiên ADB/Wireless Debugging TLS và cập nhật HTTPS + xác minh SHA-256 đều nằm trong `libhyper_vh.so`; lớp Java chỉ giữ vỏ API bắt buộc của Android, build trực tiếp bằng `scripts/build-android.ps1` không cần Gradle).
 
 ## Build APK cục bộ (Windows PowerShell)
 

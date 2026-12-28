@@ -6,21 +6,13 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
-import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
-import java.util.Locale;
-import java.util.regex.Pattern;
+import org.json.JSONObject;
 
 public final class ThemeBridge {
     public static final String THEME_MANAGER_PKG = "com.android.thememanager";
     public static final String DEFAULT_THEME_ID = "0";
-    private static final Pattern BCP47_PATTERN =
-        Pattern.compile("^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$");
-    private static final Pattern SAFE_THEME_ID_PATTERN =
-        Pattern.compile("^[0-9A-Fa-f-]{1,64}$");
-    private static final Pattern SAFE_COMPONENT_PATTERN =
-        Pattern.compile("^[A-Za-z0-9_.$]{1,192}$");
 
     public enum Status {
         READY_ADB_TLS,
@@ -65,15 +57,6 @@ public final class ThemeBridge {
         }
     }
 
-    public static ExecResult execPrivileged(Context ctx, String shellCommand) throws Exception {
-        LocalAdbManager adb = LocalAdbManager.getInstance();
-        LocalAdbManager.State adbState = adb.getState();
-        if (adbState == LocalAdbManager.State.READY_TLS || adbState == LocalAdbManager.State.READY_TCP) {
-            return adb.exec(ctx, shellCommand);
-        }
-        throw new IllegalStateException("Chưa kết nối Gỡ lỗi không dây hoặc Gỡ lỗi USB.");
-    }
-
     public static boolean openDeveloperOptions(Context ctx) {
         Intent dev = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
         dev.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -101,8 +84,7 @@ public final class ThemeBridge {
             legacy.putExtra("api_called_from", "Themes");
             legacy.putExtra("theme_file_path", optionalMtzPath);
             legacy.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ResolveInfo resolved = pm.resolveActivity(legacy, 0);
-            if (resolved != null) {
+            if (pm.resolveActivity(legacy, 0) != null) {
                 ctx.startActivity(legacy);
                 return true;
             }
@@ -132,24 +114,22 @@ public final class ThemeBridge {
     }
 
     public static boolean isSafeThemeId(String themeId) {
-        if (themeId == null) {
-            return false;
-        }
-        String trimmed = themeId.trim();
-        if (!SAFE_THEME_ID_PATTERN.matcher(trimmed).matches()) {
-            return false;
-        }
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
-            if (ch != '-') {
-                return true;
-            }
-        }
-        return false;
+        return themeId != null && NativeThemeEngine.nativeIsSafeThemeId(themeId);
     }
 
-    private static boolean isSafeComponentName(String name) {
-        return name != null && SAFE_COMPONENT_PATTERN.matcher(name).matches();
+    public static String resolveLocalThemeActivityName(Context ctx, String themeId) {
+        if (!isSafeThemeId(themeId)) {
+            return "";
+        }
+        Intent intent = buildLocalThemeIntent(themeId, true);
+        ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
+        if (resolved != null
+            && resolved.activityInfo != null
+            && THEME_MANAGER_PKG.equals(resolved.activityInfo.packageName)
+            && resolved.activityInfo.name != null) {
+            return resolved.activityInfo.name;
+        }
+        return "";
     }
 
     private static Intent buildLocalThemeIntent(String themeId, boolean autoApply) {
@@ -171,106 +151,18 @@ public final class ThemeBridge {
             return false;
         }
         Intent intent = buildLocalThemeIntent(themeId, autoApply);
-        ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
-        if (resolved == null) {
+        if (ctx.getPackageManager().resolveActivity(intent, 0) == null) {
             return false;
         }
         ctx.startActivity(intent);
         return true;
     }
 
-    public static boolean autoApplyThemeViaAdb(Context ctx, String themeId) {
-        if (!isSafeThemeId(themeId)) {
-            return false;
-        }
-        String safeId = themeId.trim();
-        Intent intent = buildLocalThemeIntent(safeId, true);
-        ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
-        String targetFlag;
-        if (resolved != null
-            && resolved.activityInfo != null
-            && THEME_MANAGER_PKG.equals(resolved.activityInfo.packageName)
-            && isSafeComponentName(resolved.activityInfo.name)) {
-            targetFlag = "-n '" + THEME_MANAGER_PKG + "/" + resolved.activityInfo.name + "'";
-        } else {
-            targetFlag = "-p '" + THEME_MANAGER_PKG + "'";
-        }
-        String cmd = "am start "
-            + "-a android.intent.action.VIEW "
-            + "-c android.intent.category.DEFAULT "
-            + "-d 'ViewLocalResource://view.local.resource#" + safeId + "' "
-            + targetFlag + " "
-            + "-f 0x14000000 "
-            + "--es REQUEST_RESOURCE_CODE theme "
-            + "--ei REQUEST_SOURCE_TYPE 1 "
-            + "--ez REQUEST_APPLY_EVENT true";
-        try {
-            ExecResult r = execPrivileged(ctx, cmd);
-            String combined = ((r.stdout != null ? r.stdout : "") + "\n" + (r.stderr != null ? r.stderr : ""));
-            return r.exitCode == 0
-                && !combined.contains("Error:")
-                && !combined.contains("Exception");
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    public static Boolean isThemeInstalledOnDeviceViaAdb(Context ctx, String themeId) {
-        if (!isSafeThemeId(themeId)) {
-            return null;
-        }
-        String safeId = themeId.trim();
-        String cmd = "if [ -s '/sdcard/Android/data/com.android.thememanager/files/MIUI/theme/.data/meta/theme/"
-            + safeId + ".mrm' ]; then echo FOUND; else echo MISSING; fi";
-        try {
-            ExecResult r = execPrivileged(ctx, cmd);
-            if (r.exitCode == 0 && r.stdout != null) {
-                if (r.stdout.contains("FOUND")) {
-                    return Boolean.TRUE;
-                }
-                if (r.stdout.contains("MISSING")) {
-                    return Boolean.FALSE;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    public static Boolean isThemeOverlayActiveViaAdb(Context ctx) {
-        String cmd = "if [ -s /data/system/theme/com.android.settings ] "
-            + "|| [ -s /data/system/theme/com.android.systemui ] "
-            + "|| [ -s /data/system/theme/framework-res ]; then echo ACTIVE; else echo LOST; fi";
-        try {
-            ExecResult r = execPrivileged(ctx, cmd);
-            if (r.exitCode == 0 && r.stdout != null) {
-                if (r.stdout.contains("ACTIVE")) {
-                    return Boolean.TRUE;
-                }
-                if (r.stdout.contains("LOST")) {
-                    return Boolean.FALSE;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
     public static boolean grantBackgroundGuardExemptions(Context ctx) {
-        String pkg = ctx.getPackageName();
-        String cmd = "dumpsys deviceidle whitelist +" + pkg + " 2>/dev/null || true; "
-            + "cmd appops set " + pkg + " RUN_IN_BACKGROUND allow 2>/dev/null || true; "
-            + "cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true; "
-            + "cmd appops set " + pkg + " WAKE_LOCK allow 2>/dev/null || true; "
-            + "cmd appops set " + pkg + " 10008 allow 2>/dev/null || true; "
-            + "cmd appops set " + pkg + " 10021 allow 2>/dev/null || true; "
-            + "echo GUARD_EXEMPT_OK";
-        try {
-            ExecResult r = execPrivileged(ctx, cmd);
-            return r.exitCode == 0 && r.stdout != null && r.stdout.contains("GUARD_EXEMPT_OK");
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return NativeThemeEngine.nativeGrantBackgroundExemptions(
+            LocalAdbManager.getKeyDir(ctx).getAbsolutePath(),
+            ctx.getPackageName()
+        );
     }
 
     public static boolean isIgnoringBatteryOptimizations(Context ctx) {
@@ -295,165 +187,37 @@ public final class ThemeBridge {
         return false;
     }
 
-    public static final class DeviceThemeProfile {
-        public final int platform;
-        public final String adapterVersion;
-
-        public DeviceThemeProfile(int platform, String adapterVersion) {
-            this.platform = platform;
-            this.adapterVersion = adapterVersion;
-        }
-    }
-
-    public static DeviceThemeProfile detectDeviceThemeProfile(Context ctx) {
-        try {
-            ExecResult r = execPrivileged(
-                ctx,
-                "echo \"$(getprop ro.mi.os.version.code)|$(getprop ro.miui.ui.version.code)\""
-            );
-            if (r.exitCode == 0 && r.stdout != null) {
-                String line = r.stdout.trim();
-                int sep = line.indexOf('|');
-                if (sep >= 0) {
-                    int osCode = parseIntSafe(line.substring(0, sep).trim());
-                    int uiCode = parseIntSafe(line.substring(sep + 1).trim());
-                    if (osCode > 0) {
-                        return new DeviceThemeProfile(Math.min(14 + osCode, 17), osCode + ".0");
-                    }
-                    if (uiCode >= 12 && uiCode <= 17) {
-                        return new DeviceThemeProfile(uiCode, "1.0");
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        int sdk = Build.VERSION.SDK_INT;
-        if (sdk >= 36) {
-            return new DeviceThemeProfile(17, "3.0");
-        }
-        if (sdk == 35) {
-            return new DeviceThemeProfile(16, "2.0");
-        }
-        if (sdk == 34) {
-            return new DeviceThemeProfile(15, "1.0");
-        }
-        return new DeviceThemeProfile(14, "1.0");
-    }
-
-    private static int parseIntSafe(String raw) {
-        if (raw == null || raw.isEmpty()) {
-            return 0;
-        }
-        try {
-            return Integer.parseInt(raw);
-        } catch (NumberFormatException ignored) {
-            return 0;
-        }
-    }
-
     public static String normalizePrimaryLocale(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty() || "null".equalsIgnoreCase(trimmed)) {
-            return "";
-        }
-        int comma = trimmed.indexOf(',');
-        String first = (comma >= 0 ? trimmed.substring(0, comma) : trimmed).trim().replace('_', '-');
-        if (!BCP47_PATTERN.matcher(first).matches()) {
-            return "";
-        }
-        return first;
+        return raw == null ? "" : NativeThemeEngine.nativeNormalizePrimaryLocale(raw);
     }
 
     public static String formatLocaleLabel(String localeTag) {
-        String norm = normalizePrimaryLocale(localeTag);
-        if (norm.isEmpty()) {
-            return localeTag == null ? "" : localeTag.trim();
-        }
-        String lower = norm.toLowerCase(Locale.ROOT);
-        if (lower.equals("en-us") || lower.equals("en-gb") || lower.equals("en")) {
-            return "Tiếng Anh (" + norm + ")";
-        }
-        if (lower.equals("zh-cn") || lower.equals("zh-hans") || lower.equals("zh")) {
-            return "Tiếng Trung giản thể (" + norm + ")";
-        }
-        if (lower.equals("zh-tw") || lower.equals("zh-hk") || lower.equals("zh-hant")) {
-            return "Tiếng Trung phồn thể (" + norm + ")";
-        }
-        if (lower.equals("vi-vn") || lower.equals("vi")) {
-            return "Tiếng Việt (" + norm + ")";
-        }
-        return norm;
-    }
-
-    public static String detectCurrentLocale(Context ctx) {
-        try {
-            ExecResult r = execPrivileged(
-                ctx,
-                "echo \"$(settings get system system_locales)|$(getprop persist.sys.locale)|$(getprop ro.product.locale)\""
-            );
-            if (r.exitCode == 0 && r.stdout != null) {
-                String[] parts = r.stdout.trim().split("\\|", -1);
-                for (String p : parts) {
-                    String norm = normalizePrimaryLocale(p);
-                    if (!norm.isEmpty()) {
-                        return norm;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return "";
+        return localeTag == null ? "" : NativeThemeEngine.nativeFormatLocaleLabel(localeTag);
     }
 
     public static String detectFactoryLocale(Context ctx) {
-        try {
-            ExecResult r = execPrivileged(ctx, "getprop ro.product.locale");
-            if (r.exitCode == 0 && r.stdout != null) {
-                return normalizePrimaryLocale(r.stdout);
-            }
-        } catch (Throwable ignored) {
-        }
-        return "";
+        return NativeThemeEngine.nativeDetectFactoryLocale(
+            LocalAdbManager.getKeyDir(ctx).getAbsolutePath()
+        );
     }
 
     public static ExecResult setDeviceLocale(Context ctx, String localeTag) throws Exception {
-        String safe = normalizePrimaryLocale(localeTag);
-        if (safe.isEmpty()) {
-            throw new IllegalArgumentException("Mã ngôn ngữ không hợp lệ.");
+        String raw = NativeThemeEngine.nativeSetDeviceLocale(
+            LocalAdbManager.getKeyDir(ctx).getAbsolutePath(),
+            localeTag
+        );
+        JSONObject obj = new JSONObject(raw);
+        if (!obj.optBoolean("ok", false)) {
+            throw new IllegalStateException(obj.optString("error", "Không đổi được ngôn ngữ."));
         }
-        String cmd = "settings put system system_locales '" + safe + "'; "
-            + "cmd locale set-device-locale '" + safe + "' 2>/dev/null || true; "
-            + "setprop persist.sys.locale '" + safe + "' 2>/dev/null || true; "
-            + "getprop persist.sys.locale";
-        return execPrivileged(ctx, cmd);
-    }
-
-    public static ExecResult ensureDeviceLocale(Context ctx, String localeTag) throws Exception {
-        String safe = normalizePrimaryLocale(localeTag);
-        if (safe.isEmpty()) {
-            throw new IllegalArgumentException("Mã ngôn ngữ không hợp lệ.");
-        }
-        String cmd = "s=$(settings get system system_locales 2>/dev/null | tr -d '\\r\\n'); "
-            + "p=$(getprop persist.sys.locale 2>/dev/null | tr -d '\\r\\n'); "
-            + "if [ \"$s\" = '" + safe + "' ] && [ \"$p\" = '" + safe + "' ]; then "
-            + "echo 'LOCALE_ALREADY_SET'; "
-            + "else "
-            + "settings put system system_locales '" + safe + "'; "
-            + "cmd locale set-device-locale '" + safe + "' 2>/dev/null || true; "
-            + "setprop persist.sys.locale '" + safe + "' 2>/dev/null || true; "
-            + "getprop persist.sys.locale; "
-            + "fi";
-        return execPrivileged(ctx, cmd);
+        return new ExecResult(
+            obj.optInt("exit_code", 0),
+            obj.optString("stdout", ""),
+            obj.optString("stderr", "")
+        );
     }
 
     public static ExecResult setVietnameseLocale(Context ctx) throws Exception {
         return setDeviceLocale(ctx, "vi-VN");
-    }
-
-    public static ExecResult ensureVietnameseLocale(Context ctx) throws Exception {
-        return ensureDeviceLocale(ctx, "vi-VN");
     }
 }

@@ -9,7 +9,6 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -49,8 +48,6 @@ import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final String ASSET_MTZ_NAME = VietHoaGuard.ASSET_MTZ_NAME;
-    private static final String APP_PREFS = VietHoaGuard.APP_PREFS;
-    private static final String KEY_ORIGINAL_LOCALE = VietHoaGuard.KEY_ORIGINAL_LOCALE;
     private static final int REQ_STORAGE_LEGACY = 2001;
     private static final int REQ_POST_NOTIFICATIONS = 2002;
     private static final int REQ_GUARD_NOTIFICATIONS = 2003;
@@ -1031,7 +1028,7 @@ public final class MainActivity extends Activity {
             guardActionBtn.setEnabled(!busy);
             guardActionBtn.setVisibility(View.VISIBLE);
             guardHintView.setText(
-                "Ngôn ngữ hiện tại là " + ThemeBridge.formatLocaleLabel(st.currentLocaleTag) + "."
+                "Ngôn ngữ hiện tại là " + st.currentLocaleLabel + "."
             );
             return;
         }
@@ -1154,13 +1151,7 @@ public final class MainActivity extends Activity {
             setBusy(true);
             showMessage("Đang chuẩn bị áp dụng lại giao diện Tiếng Việt...", false);
             executor.execute(() -> {
-                String activeThemeId = VietHoaGuard.ensureThemeDataPresentViaAdb(MainActivity.this, themeId);
-                try {
-                    ThemeBridge.ensureVietnameseLocale(MainActivity.this);
-                } catch (Throwable ignored) {
-                }
-                ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
-                VietHoaGuard.recordApplyTriggered(MainActivity.this);
+                String activeThemeId = VietHoaGuard.prepareImmediateRestore(MainActivity.this, themeId);
                 runOnUiThread(() -> {
                     setBusy(false);
                     boolean launched = ThemeBridge.autoApplyTheme(MainActivity.this, activeThemeId);
@@ -1277,52 +1268,35 @@ public final class MainActivity extends Activity {
         showMessage("Đang chuẩn bị dữ liệu và nạp giao diện Việt hoá...", false);
         executor.execute(() -> {
             try {
-                if (!expectedSha256.isEmpty()
-                    && !NativeThemeEngine.nativeVerifySha256(bundledMtzFile.getAbsolutePath(), expectedSha256)) {
-                    throw new IllegalStateException("Gói giao diện bị lỗi toàn vẹn.");
-                }
-                ThemeBridge.DeviceThemeProfile profile =
-                    ThemeBridge.detectDeviceThemeProfile(MainActivity.this);
-                String prepJson = NativeThemeEngine.nativePrepareThemeData(
-                    bundledMtzFile.getAbsolutePath(),
-                    stagingDir.getAbsolutePath(),
-                    profile.platform,
-                    profile.adapterVersion
-                );
-                JSONObject prep = new JSONObject(prepJson);
-                if (!prep.optBoolean("ok", false)) {
-                    throw new IllegalStateException(prep.optString("error", "Không chuẩn bị được dữ liệu"));
-                }
-                String themeId = prep.getString("theme_id");
-                String dataPath = prep.getString("staging_data_dir");
-                String title = prep.optString("title", "HyperOS Mặc Định Việt Hoá");
-                int modules = prep.optInt("module_count", 0);
+                JSONObject req = new JSONObject();
+                req.put("state_dir", VietHoaGuard.getGuardStateDir(MainActivity.this).getAbsolutePath());
+                req.put("key_dir", LocalAdbManager.getKeyDir(MainActivity.this).getAbsolutePath());
+                req.put("package_name", getPackageName());
+                req.put("bundled_mtz_path", bundledMtzFile.getAbsolutePath());
+                req.put("staging_dir", stagingDir.getAbsolutePath());
+                req.put("expected_sha256", expectedSha256);
+                req.put("sdk_int", Build.VERSION.SDK_INT);
 
-                String script = NativeThemeEngine.nativeBuildInstallScript(
-                    dataPath,
-                    bundledMtzFile.getAbsolutePath()
-                );
-                ThemeBridge.ExecResult res = ThemeBridge.execPrivileged(MainActivity.this, script);
-                if (res.exitCode != 0 || !res.stdout.contains("INSTALL_OK")) {
-                    String detail = (res.stderr + "\n" + res.stdout).trim();
-                    throw new IllegalStateException(
-                        detail.isEmpty() ? "Không ghi được vào thư mục Chủ đề." : detail
-                    );
+                JSONObject res = new JSONObject(NativeThemeEngine.nativeInstallBundledTheme(req.toString()));
+                if (!res.optBoolean("ok", false)) {
+                    throw new IllegalStateException(res.optString("error", "Cài đặt thất bại."));
                 }
-
-                captureOriginalLocaleIfNeeded();
-                ThemeBridge.ExecResult locRes = ThemeBridge.ensureVietnameseLocale(MainActivity.this);
+                String themeId = res.getString("theme_id");
+                String title = res.optString("title", "HyperOS Mặc Định Việt Hoá");
+                int modules = res.optInt("module_count", 0);
+                String localeStatus = res.optString("locale_status", "failed");
                 String locNote;
-                if (locRes.exitCode == 0 && locRes.stdout != null && locRes.stdout.contains("LOCALE_ALREADY_SET")) {
+                if ("already_set".equals(localeStatus)) {
                     locNote = "\nNgôn ngữ hệ thống đang là Tiếng Việt (vi-VN).";
-                } else if (locRes.exitCode == 0) {
+                } else if ("updated".equals(localeStatus)) {
                     locNote = "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN).";
                 } else {
                     locNote = "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
                 }
 
-                ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
-                VietHoaGuard.onThemeInstalled(MainActivity.this, themeId);
+                VietHoaGuard.dismissAlertNotification(MainActivity.this);
+                VietHoaGuard.syncRuntime(MainActivity.this);
+                VietHoaGuard.notifyStateChanged(MainActivity.this);
 
                 runOnUiThread(() -> {
                     lastInstalledThemeId = themeId;
@@ -1475,7 +1449,6 @@ public final class MainActivity extends Activity {
         setBusy(true);
         executor.execute(() -> {
             try {
-                captureOriginalLocaleIfNeeded();
                 ThemeBridge.ExecResult res = ThemeBridge.setVietnameseLocale(MainActivity.this);
                 boolean ok = res.exitCode == 0;
                 String msg = ok
@@ -1506,17 +1479,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void captureOriginalLocaleIfNeeded() {
-        SharedPreferences prefs = getSharedPreferences(APP_PREFS, MODE_PRIVATE);
-        if (!prefs.getString(KEY_ORIGINAL_LOCALE, "").isEmpty()) {
-            return;
-        }
-        String current = ThemeBridge.detectCurrentLocale(this);
-        if (!current.isEmpty() && !current.toLowerCase(Locale.ROOT).startsWith("vi")) {
-            prefs.edit().putString(KEY_ORIGINAL_LOCALE, current).apply();
-        }
-    }
-
     private void onResetClicked() {
         if (busy) {
             return;
@@ -1532,8 +1494,7 @@ public final class MainActivity extends Activity {
         }
         setBusy(true);
         executor.execute(() -> {
-            String savedOrig = getSharedPreferences(APP_PREFS, MODE_PRIVATE)
-                .getString(KEY_ORIGINAL_LOCALE, "");
+            String savedOrig = VietHoaGuard.getOriginalLocale(MainActivity.this);
             String factoryLocale = ThemeBridge.detectFactoryLocale(MainActivity.this);
             runOnUiThread(() -> {
                 setBusy(false);
@@ -1641,43 +1602,39 @@ public final class MainActivity extends Activity {
         showMessage("Đang gỡ giao diện Việt hoá và khôi phục cấu hình gốc...", false);
         executor.execute(() -> {
             try {
-                String script = NativeThemeEngine.nativeBuildResetScript(
-                    bundledThemeId,
-                    lastInstalledThemeId,
-                    bundledMtzSha1
-                );
-                ThemeBridge.ExecResult res = ThemeBridge.execPrivileged(MainActivity.this, script);
-                if (res.exitCode != 0 || !res.stdout.contains("RESET_OK")) {
-                    String detail = (res.stderr + "\n" + res.stdout).trim();
+                JSONObject req = new JSONObject();
+                req.put("state_dir", VietHoaGuard.getGuardStateDir(MainActivity.this).getAbsolutePath());
+                req.put("key_dir", LocalAdbManager.getKeyDir(MainActivity.this).getAbsolutePath());
+                req.put("staging_dir", stagingDir.getAbsolutePath());
+                req.put("current_theme_id", bundledThemeId);
+                req.put("last_theme_id", lastInstalledThemeId);
+                req.put("mtz_sha1", bundledMtzSha1);
+                req.put("target_locale", targetLocale != null ? targetLocale : "");
+
+                JSONObject res = new JSONObject(NativeThemeEngine.nativeResetToStock(req.toString()));
+                if (!res.optBoolean("ok", false)) {
                     throw new IllegalStateException(
-                        detail.isEmpty() ? "Không gỡ được tệp giao diện Việt hoá." : detail
+                        res.optString("error", "Không gỡ được tệp giao diện Việt hoá.")
                     );
                 }
 
-                boolean localeChangedOk = false;
+                boolean localeChangedOk = res.optBoolean("locale_changed_ok", false);
+                String localeLabel = res.optString("locale_label", "");
                 String localeNote;
                 if (targetLocale != null && !targetLocale.isEmpty()) {
-                    ThemeBridge.ExecResult locRes = ThemeBridge.setDeviceLocale(MainActivity.this, targetLocale);
-                    if (locRes.exitCode == 0) {
-                        localeChangedOk = true;
-                        localeNote = "\nĐã đặt lại ngôn ngữ: " + ThemeBridge.formatLocaleLabel(targetLocale)
+                    if (localeChangedOk) {
+                        localeNote = "\nĐã đặt lại ngôn ngữ: " + localeLabel
                             + ". Khởi động lại máy để mọi ứng dụng cập nhật đầy đủ.";
                     } else {
-                        localeNote = "\nLưu ý: chưa đổi lại được ngôn ngữ ("
-                            + ThemeBridge.formatLocaleLabel(targetLocale) + ").";
+                        localeNote = "\nLưu ý: chưa đổi lại được ngôn ngữ (" + localeLabel + ").";
                     }
                 } else {
                     localeNote = "\nGiữ nguyên ngôn ngữ hiện tại.";
                 }
 
-                deleteRecursively(stagingDir);
-                VietHoaGuard.onStockReset(MainActivity.this);
-                if (localeChangedOk) {
-                    getSharedPreferences(APP_PREFS, MODE_PRIVATE)
-                        .edit()
-                        .remove(KEY_ORIGINAL_LOCALE)
-                        .apply();
-                }
+                VietHoaGuard.dismissAlertNotification(MainActivity.this);
+                VietHoaGuard.stopRuntime(MainActivity.this);
+                VietHoaGuard.notifyStateChanged(MainActivity.this);
 
                 final String finalLocaleNote = localeNote;
                 runOnUiThread(() -> {
@@ -1710,19 +1667,5 @@ public final class MainActivity extends Activity {
                 });
             }
         });
-    }
-
-    private void deleteRecursively(File target) {
-        if (target == null || !target.exists()) {
-            return;
-        }
-        File[] children = target.listFiles();
-        if (children != null) {
-            for (File child : children) {
-                deleteRecursively(child);
-            }
-        }
-        //noinspection ResultOfMethodCallIgnored
-        target.delete();
     }
 }
