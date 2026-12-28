@@ -69,9 +69,15 @@ SVG_ALLOWED_CHARS = set("0123456789.,-+ mMlLhHvVcCsSqQtTaAzZ")
 UNSAFE_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:path_data|path_string|motion_easing|interpolator|cubic_bezier|"
     r"font_family|typeface|iconfont_path|provider_authority|file_provider|"
-    r"cdn_prefix|app_pkg_name|package_name|account_type|wave_path)(?:$|_)"
+    r"cdn_prefix|app_pkg_name|package_name|account_type|wave_path|"
+    r"default_wallpaper_type|wallpaper_type|geometry_id|moon_id|snowmountain_id|"
+    r"miui_pad_c_date|show_values_flag|custom_theme|personalize_aod_title_case|"
+    r"date_picker_mode|time_picker_mode|media_ttt_default_device_type|"
+    r"notification_log_details_key)(?:$|_)|^rearCameraType|^(?:en|dis)ableNetwork$"
 )
 UNSAFE_SUFFIX_KEY_RE = re.compile(r"(?i)(?:_path|_behavior)$")
+SINGLE_LOCALE_CODE_KEY_RE = re.compile(r"(?i)(?:_id|_type|_flag|_mode|_code|_case)$")
+SINGLE_LOCALE_CODE_VAL_RE = re.compile(r"^[a-z][a-zA-Z0-9_]*$")
 JAVA_CLASS_RE = re.compile(r"^(?:com|android|androidx|miui|org|java|javax|kotlin|dalvik)\.[a-zA-Z0-9_.$]+$")
 RAW_URI_RE = re.compile(r"^(?:content|file|http|https|android-app|market|miui|theme)://", re.IGNORECASE)
 ASSET_PATH_RE = re.compile(
@@ -95,10 +101,22 @@ def _looks_like_svg_path(val: str) -> bool:
     return (allowed_count / len(s)) >= 0.80
 
 
+def _has_broken_html(val: str) -> bool:
+    if ("<a href=" in val or "<a " in val) and "</a>" not in val and "</a >" not in val:
+        return True
+    if "<Data>" in val and "</Data>" not in val:
+        return True
+    if "<xliff:g" in val and "</xliff:g>" not in val:
+        return True
+    return False
+
+
 def is_unsafe_technical_entry(key: str, src: str, vi: str, tier: int) -> bool:
     s = (src or "").strip()
     v = (vi or "").strip()
     if BEZIER_BAD_RE.search(s) or BEZIER_BAD_RE.search(v):
+        return True
+    if _has_broken_html(v):
         return True
     if CSS_PATH_FN_RE.match(s):
         return True
@@ -883,7 +901,9 @@ def cmd_extract() -> int:
             elif en and CJK_RE.search(en):
                 should_translate = True
             elif en and is_human_ui_text(en):
-                should_translate = True
+                en_s = en.strip()
+                if not SINGLE_LOCALE_CODE_KEY_RE.search(key) and not SINGLE_LOCALE_CODE_VAL_RE.match(en_s):
+                    should_translate = True
 
             if not should_translate:
                 del mod_res[key]
@@ -1424,6 +1444,7 @@ def _write_theme_values_xml(
     strings: dict[str, str],
     arrays: dict[str, list[str]],
     pkg_attr: str | None = None,
+    extra_blocks: list[tuple[dict[str, str], dict[str, list[str]], str | None]] | None = None,
 ) -> None:
     def _emit_block(lines: list[str], s_map: dict[str, str], a_map: dict[str, list[str]], pkg: str | None) -> None:
         pkg_frag = f' package="{xml_escape(pkg)}"' if pkg else ""
@@ -1441,6 +1462,8 @@ def _write_theme_values_xml(
         f'<MIUI_Theme_Values template="{template}">',
     ]
     _emit_block(lines, strings, arrays, pkg_attr)
+    for extra_s, extra_a, extra_pkg in (extra_blocks or []):
+        _emit_block(lines, extra_s, extra_a, extra_pkg)
     lines.append("</MIUI_Theme_Values>")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1811,6 +1834,12 @@ def cmd_build() -> int:
     dropped_bad = 0
     dropped_unsafe = 0
 
+    # Fold framework-res (package="android") into framework-miui-res so ThemeResourcesSystem.checkUpdate()
+    # does not trigger HyperOS's mUpdatedTime != mPackageZipFile.checkUpdate() reparse loop in system_server.
+    folded_fw_strings: dict[str, str] = {}
+    folded_fw_arrays: dict[str, list[str]] = {}
+    pending_fw_miui: tuple[dict[str, str], dict[str, list[str]]] | None = None
+
     all_mods = sorted(set(catalog["modules"].keys()) | set(wf_by_mod.keys()) | set(wf_arrays.keys()))
     for mod in all_mods:
         if mod in SKIP_BUILD_MODULES:
@@ -2054,21 +2083,28 @@ def cmd_build() -> int:
         if not out_strings and not out_arrays:
             continue
 
+        if mod == "framework-res":
+            folded_fw_strings = out_strings
+            folded_fw_arrays = out_arrays
+            continue
+        if mod == "framework-miui-res":
+            pending_fw_miui = (out_strings, out_arrays)
+            continue
+
         mod_dir = OUTPUT_THEME_DIR / mod
-        pkg_attr = "android" if mod == "framework-res" else ("android.miui" if mod == "framework-miui-res" else None)
         _write_theme_values_xml(
             mod_dir / "theme_values.xml",
             "LightTemplate",
             out_strings,
             out_arrays,
-            pkg_attr,
+            None,
         )
         _write_theme_values_xml(
             mod_dir / "nightmode" / "theme_values.xml",
             "DarkTemplate",
             out_strings,
             out_arrays,
-            pkg_attr,
+            None,
         )
         manifest_inner[mod] = {
             "compress_type": 8,
@@ -2080,6 +2116,37 @@ def cmd_build() -> int:
         }
         total_strings += len(out_strings)
         total_arrays += len(out_arrays)
+
+    if pending_fw_miui is not None or folded_fw_strings or folded_fw_arrays:
+        miui_s, miui_a = pending_fw_miui if pending_fw_miui is not None else ({}, {})
+        extra_blocks = [(folded_fw_strings, folded_fw_arrays, "android")] if (folded_fw_strings or folded_fw_arrays) else []
+        mod_dir = OUTPUT_THEME_DIR / "framework-miui-res"
+        _write_theme_values_xml(
+            mod_dir / "theme_values.xml",
+            "LightTemplate",
+            miui_s,
+            miui_a,
+            "android.miui",
+            extra_blocks,
+        )
+        _write_theme_values_xml(
+            mod_dir / "nightmode" / "theme_values.xml",
+            "DarkTemplate",
+            miui_s,
+            miui_a,
+            "android.miui",
+            extra_blocks,
+        )
+        manifest_inner["framework-miui-res"] = {
+            "compress_type": 8,
+            "dirs": ["nightmode/"],
+            "compress_types": {
+                "theme_values.xml": 8,
+                "nightmode/theme_values.xml": 8,
+            },
+        }
+        total_strings += len(miui_s) + len(folded_fw_strings)
+        total_arrays += len(miui_a) + len(folded_fw_arrays)
 
     # description.xml
     mod_ver_str = "".join(f"{m}:0.0.1;" for m in CORE_DESC_MODULES if m in manifest_inner)

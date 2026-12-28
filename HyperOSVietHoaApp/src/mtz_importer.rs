@@ -36,6 +36,7 @@ const LEGACY_INSTALL_CLEANUP_IDS: &[&str] = &[
     LEGACY_V102_PREV3_THEME_ID,
     LEGACY_V102_PREV4_THEME_ID,
     LEGACY_V102_THEME_ID,
+    LEGACY_V103_THEME_ID,
 ];
 
 const LEGACY_ACCESSIBILITY_CLEANUP_SH: &str = "\
@@ -58,6 +59,20 @@ case \":$cur:\" in\n\
     ;;\n\
 esac\n\
 appops set dev.hypervh.mi ACCESS_RESTRICTED_SETTINGS default 2>/dev/null || true\n";
+
+const WALLPAPER_TYPE_HEAL_SH: &str = "\
+wp_type=$(settings get secure flag_lock_wallpaper_type 2>/dev/null | tr -d '\\r\\n')\n\
+case \"$wp_type\" in\n\
+  ''|null|image|video|dark|sensor|default) ;;\n\
+  *) settings put secure flag_lock_wallpaper_type image 2>/dev/null || true ;;\n\
+esac\n\
+tpl=$(settings get secure constant_template_editor_info 2>/dev/null || true)\n\
+case \"$tpl\" in\n\
+  *'\"resourceType\":\"Ảnh\"'*)\n\
+    fixed=$(printf '%s' \"$tpl\" | sed 's/\"resourceType\":\"Ảnh\"/\"resourceType\":\"image\"/g')\n\
+    settings put secure constant_template_editor_info \"$fixed\" 2>/dev/null || true\n\
+    ;;\n\
+esac\n";
 
 pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) -> (u32, String) {
     let platform = if (12..=18).contains(&platform_override) {
@@ -739,6 +754,7 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          chmod 0664 \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
          {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
+         {WALLPAPER_TYPE_HEAL_SH}\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
          else\n\
@@ -823,6 +839,7 @@ pub fn build_reset_script(current_theme_id: &str, last_theme_id: &str, mtz_sha1:
          rm -f \"$SNAP\" 2>/dev/null || true\n\
          am force-stop com.android.thememanager 2>/dev/null || true\n\
          {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
+         {WALLPAPER_TYPE_HEAL_SH}\
          echo 'RESET_OK'\n"
     )
 }

@@ -475,6 +475,7 @@ pub fn is_theme_installed_via_adb(key_dir: &Path, theme_id: &str) -> Option<bool
 pub fn is_theme_overlay_active_via_adb(key_dir: &Path) -> Option<bool> {
     let cmd = "if [ -s /data/system/theme/com.android.settings ] \
         || [ -s /data/system/theme/com.android.systemui ] \
+        || [ -s /data/system/theme/framework-miui-res ] \
         || [ -s /data/system/theme/framework-res ]; then echo ACTIVE; else echo LOST; fi";
     let (res, _) = exec_session(key_dir, cmd).ok()?;
     if res.exit_code != 0 {
@@ -533,6 +534,52 @@ pub fn auto_apply_theme_via_adb(
     }
 }
 
+pub fn build_silent_apply_adb_command(
+    pkg: &str,
+    mode: &str,
+    theme_id: &str,
+    resolved_activity: &str,
+) -> Result<String, String> {
+    if !is_safe_package_name(pkg) {
+        return Err("Tên gói ứng dụng không hợp lệ.".to_owned());
+    }
+    if mode != "apply" && mode != "reset" {
+        return Err("Chế độ áp dụng ngầm không hợp lệ.".to_owned());
+    }
+    if !is_safe_theme_id(theme_id) {
+        return Err("Mã chủ đề không hợp lệ.".to_owned());
+    }
+    let safe_pkg = pkg.trim();
+    let safe_id = theme_id.trim();
+    let act = resolved_activity.trim();
+    let act_arg = if is_safe_component_name(act) {
+        format!(" '{act}'")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "apk=$(pm path '{safe_pkg}' 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\\r\\n'); \
+         if [ -z \"$apk\" ]; then echo 'SILENT_APPLY_FAIL:no_apk'; exit 1; fi; \
+         CLASSPATH=\"$apk\" app_process / dev.hypervh.mi.SilentThemeRunner '{mode}' '{safe_id}'{act_arg}"
+    ))
+}
+
+pub fn silent_apply_theme_via_adb(
+    key_dir: &Path,
+    pkg: &str,
+    mode: &str,
+    theme_id: &str,
+    resolved_activity: &str,
+) -> bool {
+    let Ok(cmd) = build_silent_apply_adb_command(pkg, mode, theme_id, resolved_activity) else {
+        return false;
+    };
+    matches!(
+        exec_session(key_dir, &cmd),
+        Ok((res, _)) if res.exit_code == 0 && res.stdout.contains("SILENT_APPLY_OK")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +630,24 @@ mod tests {
         let fallback = build_auto_apply_adb_command("1234-abcd", "bad;act").expect("fallback");
         assert!(fallback.contains("-p 'com.android.thememanager'"));
         assert!(build_auto_apply_adb_command("../evil", "").is_err());
+    }
+
+    #[test]
+    fn test_build_silent_apply_command() {
+        let cmd = build_silent_apply_adb_command(
+            "dev.hypervh.mi",
+            "apply",
+            "1234-abcd",
+            "com.android.thememanager.module.detail.view.ThemeDetailActivity",
+        )
+        .expect("valid silent apply");
+        assert!(cmd.contains("dev.hypervh.mi.SilentThemeRunner 'apply' '1234-abcd' 'com.android.thememanager.module.detail.view.ThemeDetailActivity'"));
+        let reset = build_silent_apply_adb_command("dev.hypervh.mi", "reset", "0", "bad;act")
+            .expect("valid silent reset");
+        assert!(reset.ends_with("SilentThemeRunner 'reset' '0'"));
+        assert!(build_silent_apply_adb_command("badpkg", "apply", "0", "").is_err());
+        assert!(build_silent_apply_adb_command("dev.hypervh.mi", "wipe", "0", "").is_err());
+        assert!(build_silent_apply_adb_command("dev.hypervh.mi", "apply", "../x", "").is_err());
     }
 
     #[test]

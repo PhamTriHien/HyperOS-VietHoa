@@ -39,11 +39,13 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
@@ -52,8 +54,13 @@ public final class MainActivity extends Activity {
     private static final int REQ_POST_NOTIFICATIONS = 2002;
     private static final int REQ_GUARD_NOTIFICATIONS = 2003;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile WeakReference<MainActivity> activeActivity;
+    private static volatile boolean globalBusy = false;
+    private static volatile String lastBannerMessage = "";
+    private static volatile boolean lastBannerError = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private File bundledMtzFile;
@@ -112,8 +119,21 @@ public final class MainActivity extends Activity {
     private int colorErrBg;
     private int colorErrText;
 
-    private final LocalAdbManager.Listener localAdbListener =
-        state -> runOnUiThread(this::refreshConnectionStatus);
+    private final LocalAdbManager.Listener localAdbListener = state -> runOnUiThread(() -> {
+        if (!isFinishing() && !isDestroyed()) {
+            refreshConnectionStatus();
+        }
+    });
+
+    private static void postToActiveUi(Consumer<MainActivity> action) {
+        MAIN_HANDLER.post(() -> {
+            WeakReference<MainActivity> ref = activeActivity;
+            MainActivity act = ref != null ? ref.get() : null;
+            if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                action.accept(act);
+            }
+        });
+    }
 
     private final BroadcastReceiver installResultReceiver = new BroadcastReceiver() {
         @Override
@@ -138,7 +158,14 @@ public final class MainActivity extends Activity {
         stagingDir = VietHoaGuard.getStagingDir(this);
         lastInstalledThemeId = VietHoaGuard.getLastInstalledThemeId(this);
 
+        activeActivity = new WeakReference<>(this);
         setContentView(buildContentView());
+        if (globalBusy) {
+            setBusy(true);
+        }
+        if (!lastBannerMessage.isEmpty()) {
+            showMessage(lastBannerMessage, lastBannerError);
+        }
 
         IntentFilter installFilter = new IntentFilter(AppUpdater.ACTION_INSTALL_RESULT);
         IntentFilter guardFilter = new IntentFilter(VietHoaGuard.ACTION_STATE_CHANGED);
@@ -169,6 +196,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activeActivity = new WeakReference<>(this);
+        if (busy != globalBusy) {
+            setBusy(globalBusy);
+        }
+        if (!lastBannerMessage.isEmpty()) {
+            showMessage(lastBannerMessage, lastBannerError);
+        }
         LocalAdbManager.getInstance().probeAsync(this);
         VietHoaGuard.syncRuntime(this);
         refreshConnectionStatus();
@@ -212,8 +246,10 @@ public final class MainActivity extends Activity {
             }
         }
         LocalAdbManager.getInstance().stop(localAdbListener);
-        executor.shutdownNow();
-        updateExecutor.shutdownNow();
+        WeakReference<MainActivity> ref = activeActivity;
+        if (ref != null && ref.get() == this) {
+            activeActivity = null;
+        }
         super.onDestroy();
     }
 
@@ -976,15 +1012,15 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshGuardCardAsync() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        final Context appCtx = getApplicationContext();
         executor.execute(() -> {
             boolean adbReady = ThemeBridge.isReadyStatus(ThemeBridge.getStatus());
-            VietHoaGuard.LiveStatus st = VietHoaGuard.inspectLiveState(MainActivity.this, adbReady);
-            boolean batteryUnrestricted = ThemeBridge.isIgnoringBatteryOptimizations(MainActivity.this);
-            runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed()) {
-                    renderGuardCard(st, batteryUnrestricted);
-                }
-            });
+            VietHoaGuard.LiveStatus st = VietHoaGuard.inspectLiveState(appCtx, adbReady);
+            boolean batteryUnrestricted = ThemeBridge.isIgnoringBatteryOptimizations(appCtx);
+            postToActiveUi(act -> act.renderGuardCard(st, batteryUnrestricted));
         });
     }
 
@@ -1149,16 +1185,28 @@ public final class MainActivity extends Activity {
         }
         if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
             setBusy(true);
-            showMessage("Đang chuẩn bị áp dụng lại giao diện Tiếng Việt...", false);
+            showMessage("Đang áp dụng lại giao diện Tiếng Việt chạy ngầm...", false);
+            final Context appCtx = getApplicationContext();
             executor.execute(() -> {
-                String activeThemeId = VietHoaGuard.prepareImmediateRestore(MainActivity.this, themeId);
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    boolean launched = ThemeBridge.autoApplyTheme(MainActivity.this, activeThemeId);
+                VietHoaGuard.ImmediateRestoreOutcome outcome =
+                    VietHoaGuard.prepareImmediateRestore(appCtx, themeId);
+                globalBusy = false;
+                if (outcome.appliedSilently) {
+                    lastBannerMessage = "Đã áp dụng lại giao diện Tiếng Việt chạy ngầm thành công.";
+                    lastBannerError = false;
+                }
+                postToActiveUi(act -> {
+                    act.setBusy(false);
+                    act.refreshGuardCardAsync();
+                    if (outcome.appliedSilently) {
+                        act.showMessage(lastBannerMessage, false);
+                        return;
+                    }
+                    boolean launched = ThemeBridge.autoApplyTheme(act, outcome.themeId);
                     if (launched) {
-                        showMessage("Đang áp dụng lại giao diện Tiếng Việt...", false);
+                        act.showMessage("Đang áp dụng lại giao diện Tiếng Việt...", false);
                     } else {
-                        showMessage("Không mở được ứng dụng Chủ đề để áp dụng lại.", true);
+                        act.showMessage("Không mở được ứng dụng Chủ đề để áp dụng lại.", true);
                     }
                 });
             });
@@ -1197,11 +1245,14 @@ public final class MainActivity extends Activity {
 
     private void setBusy(boolean value) {
         busy = value;
+        globalBusy = value;
         progressBar.setVisibility(value ? View.VISIBLE : View.GONE);
         updateInstallButtonState();
     }
 
     private void showMessage(String message, boolean error) {
+        lastBannerMessage = message != null ? message : "";
+        lastBannerError = error;
         resultView.setVisibility(View.VISIBLE);
         resultView.setText(message);
         resultView.setTextColor(error ? colorErrText : colorOkText);
@@ -1265,17 +1316,23 @@ public final class MainActivity extends Activity {
         }
 
         setBusy(true);
-        showMessage("Đang chuẩn bị dữ liệu và nạp giao diện Việt hoá...", false);
+        showMessage("Đang nạp và áp dụng giao diện Việt hoá chạy ngầm...", false);
+        final Context appCtx = getApplicationContext();
+        final String mtzPath = bundledMtzFile.getAbsolutePath();
+        final String stagePath = stagingDir.getAbsolutePath();
+        final String sha256Copy = expectedSha256;
+        final String resolvedAct = ThemeBridge.resolveLocalThemeActivityName(appCtx, bundledThemeId);
         executor.execute(() -> {
             try {
                 JSONObject req = new JSONObject();
-                req.put("state_dir", VietHoaGuard.getGuardStateDir(MainActivity.this).getAbsolutePath());
-                req.put("key_dir", LocalAdbManager.getKeyDir(MainActivity.this).getAbsolutePath());
-                req.put("package_name", getPackageName());
-                req.put("bundled_mtz_path", bundledMtzFile.getAbsolutePath());
-                req.put("staging_dir", stagingDir.getAbsolutePath());
-                req.put("expected_sha256", expectedSha256);
+                req.put("state_dir", VietHoaGuard.getGuardStateDir(appCtx).getAbsolutePath());
+                req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+                req.put("package_name", appCtx.getPackageName());
+                req.put("bundled_mtz_path", mtzPath);
+                req.put("staging_dir", stagePath);
+                req.put("expected_sha256", sha256Copy);
                 req.put("sdk_int", Build.VERSION.SDK_INT);
+                req.put("resolved_activity", resolvedAct);
 
                 JSONObject res = new JSONObject(NativeThemeEngine.nativeInstallBundledTheme(req.toString()));
                 if (!res.optBoolean("ok", false)) {
@@ -1284,6 +1341,7 @@ public final class MainActivity extends Activity {
                 String themeId = res.getString("theme_id");
                 String title = res.optString("title", "HyperOS Mặc Định Việt Hoá");
                 int modules = res.optInt("module_count", 0);
+                boolean appliedSilently = res.optBoolean("applied_silently", false);
                 String localeStatus = res.optString("locale_status", "failed");
                 String locNote;
                 if ("already_set".equals(localeStatus)) {
@@ -1294,17 +1352,31 @@ public final class MainActivity extends Activity {
                     locNote = "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
                 }
 
-                VietHoaGuard.dismissAlertNotification(MainActivity.this);
-                VietHoaGuard.syncRuntime(MainActivity.this);
-                VietHoaGuard.notifyStateChanged(MainActivity.this);
+                VietHoaGuard.dismissAlertNotification(appCtx);
+                VietHoaGuard.syncRuntime(appCtx);
+                VietHoaGuard.notifyStateChanged(appCtx);
 
-                runOnUiThread(() -> {
-                    lastInstalledThemeId = themeId;
-                    setBusy(false);
-                    refreshGuardCardAsync();
+                globalBusy = false;
+                if (appliedSilently) {
+                    lastBannerMessage = String.format(
+                        Locale.US,
+                        "Đã nạp và áp dụng ngầm \"%s\" (%d thành phần).%s\nĐã bật tự động giữ Việt hoá chạy ngầm.",
+                        title, modules, locNote
+                    );
+                    lastBannerError = false;
+                }
+
+                postToActiveUi(act -> {
+                    act.lastInstalledThemeId = themeId;
+                    act.setBusy(false);
+                    act.refreshGuardCardAsync();
+                    if (appliedSilently) {
+                        act.showMessage(lastBannerMessage, false);
+                        return;
+                    }
                     boolean autoStarted = false;
                     try {
-                        autoStarted = ThemeBridge.autoApplyTheme(MainActivity.this, themeId);
+                        autoStarted = ThemeBridge.autoApplyTheme(act, themeId);
                     } catch (Throwable ignored) {
                     }
                     String okMsg;
@@ -1321,13 +1393,16 @@ public final class MainActivity extends Activity {
                             title, modules, locNote
                         );
                     }
-                    showMessage(okMsg, false);
+                    act.showMessage(okMsg, false);
                 });
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : "Cài đặt thất bại.";
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    showMessage("Không cài được: " + msg, true);
+                globalBusy = false;
+                lastBannerMessage = "Không cài được: " + msg;
+                lastBannerError = true;
+                postToActiveUi(act -> {
+                    act.setBusy(false);
+                    act.showMessage(lastBannerMessage, true);
                 });
             }
         });
@@ -1599,17 +1674,28 @@ public final class MainActivity extends Activity {
 
     private void executeReset(String targetLocale) {
         setBusy(true);
-        showMessage("Đang gỡ giao diện Việt hoá và khôi phục cấu hình gốc...", false);
+        showMessage("Đang gỡ giao diện Việt hoá và khôi phục gốc chạy ngầm...", false);
+        final Context appCtx = getApplicationContext();
+        final String stagePath = stagingDir.getAbsolutePath();
+        final String curId = bundledThemeId;
+        final String lastId = lastInstalledThemeId;
+        final String sha1Copy = bundledMtzSha1;
+        final String resolvedAct = ThemeBridge.resolveLocalThemeActivityName(
+            appCtx,
+            ThemeBridge.DEFAULT_THEME_ID
+        );
         executor.execute(() -> {
             try {
                 JSONObject req = new JSONObject();
-                req.put("state_dir", VietHoaGuard.getGuardStateDir(MainActivity.this).getAbsolutePath());
-                req.put("key_dir", LocalAdbManager.getKeyDir(MainActivity.this).getAbsolutePath());
-                req.put("staging_dir", stagingDir.getAbsolutePath());
-                req.put("current_theme_id", bundledThemeId);
-                req.put("last_theme_id", lastInstalledThemeId);
-                req.put("mtz_sha1", bundledMtzSha1);
+                req.put("state_dir", VietHoaGuard.getGuardStateDir(appCtx).getAbsolutePath());
+                req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+                req.put("staging_dir", stagePath);
+                req.put("package_name", appCtx.getPackageName());
+                req.put("current_theme_id", curId);
+                req.put("last_theme_id", lastId);
+                req.put("mtz_sha1", sha1Copy);
                 req.put("target_locale", targetLocale != null ? targetLocale : "");
+                req.put("resolved_activity", resolvedAct);
 
                 JSONObject res = new JSONObject(NativeThemeEngine.nativeResetToStock(req.toString()));
                 if (!res.optBoolean("ok", false)) {
@@ -1619,6 +1705,7 @@ public final class MainActivity extends Activity {
                 }
 
                 boolean localeChangedOk = res.optBoolean("locale_changed_ok", false);
+                boolean appliedSilently = res.optBoolean("applied_silently", false);
                 String localeLabel = res.optString("locale_label", "");
                 String localeNote;
                 if (targetLocale != null && !targetLocale.isEmpty()) {
@@ -1632,23 +1719,35 @@ public final class MainActivity extends Activity {
                     localeNote = "\nGiữ nguyên ngôn ngữ hiện tại.";
                 }
 
-                VietHoaGuard.dismissAlertNotification(MainActivity.this);
-                VietHoaGuard.stopRuntime(MainActivity.this);
-                VietHoaGuard.notifyStateChanged(MainActivity.this);
+                VietHoaGuard.dismissAlertNotification(appCtx);
+                VietHoaGuard.stopRuntime(appCtx);
+                VietHoaGuard.notifyStateChanged(appCtx);
+
+                globalBusy = false;
+                if (appliedSilently) {
+                    lastBannerMessage =
+                        "Đã gỡ tệp giao diện Việt hoá và áp dụng ngầm chủ đề Mặc định của Xiaomi."
+                            + localeNote;
+                    lastBannerError = false;
+                }
 
                 final String finalLocaleNote = localeNote;
-                runOnUiThread(() -> {
-                    lastInstalledThemeId = "";
-                    setBusy(false);
-                    refreshGuardCardAsync();
+                postToActiveUi(act -> {
+                    act.lastInstalledThemeId = "";
+                    act.setBusy(false);
+                    act.refreshGuardCardAsync();
+                    if (appliedSilently) {
+                        act.showMessage(lastBannerMessage, false);
+                        return;
+                    }
                     boolean appliedDefault = false;
                     try {
-                        appliedDefault = ThemeBridge.applyDefaultTheme(MainActivity.this);
+                        appliedDefault = ThemeBridge.applyDefaultTheme(act);
                     } catch (Throwable ignored) {
                     }
                     if (!appliedDefault) {
                         try {
-                            ThemeBridge.openThemeManager(MainActivity.this, null);
+                            ThemeBridge.openThemeManager(act, null);
                         } catch (Throwable ignored) {
                         }
                     }
@@ -1657,13 +1756,16 @@ public final class MainActivity extends Activity {
                             + "\nĐang áp dụng lại chủ đề Mặc định của Xiaomi."
                         : "Đã gỡ tệp giao diện Việt hoá." + finalLocaleNote
                             + "\nHãy chọn chủ đề Mặc định trong ứng dụng Chủ đề.";
-                    showMessage(msg, false);
+                    act.showMessage(msg, false);
                 });
             } catch (Throwable t) {
                 String msg = t.getMessage() != null ? t.getMessage() : "Khôi phục cấu hình gốc thất bại.";
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    showMessage("Không khôi phục được: " + msg, true);
+                globalBusy = false;
+                lastBannerMessage = "Không khôi phục được: " + msg;
+                lastBannerError = true;
+                postToActiveUi(act -> {
+                    act.setBusy(false);
+                    act.showMessage(lastBannerMessage, true);
                 });
             }
         });

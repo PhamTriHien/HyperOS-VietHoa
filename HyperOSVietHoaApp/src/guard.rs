@@ -12,6 +12,7 @@ use crate::adb_session::{
     ensure_device_locale, format_locale_label, get_snapshot, grant_background_guard_exemptions,
     is_ready_state, is_safe_theme_id, is_theme_installed_via_adb,
     is_theme_overlay_active_via_adb, normalize_primary_locale, probe_session, set_device_locale,
+    silent_apply_theme_via_adb,
 };
 use crate::mtz_importer::{
     build_install_script, build_reset_script, inspect_mtz, prepare_theme_data, verify_sha256,
@@ -34,7 +35,7 @@ const CORE_THEME_PROBES: &[&str] = &[
 const CRITICAL_THEME_PROBES: &[&str] = &[
     "com.android.settings",
     "com.android.systemui",
-    "framework-res",
+    "framework-miui-res",
 ];
 const THEME_DIR_MARKERS: &[&str] = &["rights", "fonts", "compatibility-v12", "ai_icon"];
 const VIETNAMESE_CHARS: &str =
@@ -289,11 +290,14 @@ pub struct ImmediateRestoreRequest {
     pub theme_id: String,
     #[serde(default)]
     pub sdk_int: i32,
+    #[serde(default)]
+    pub resolved_activity: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ImmediateRestoreResult {
     pub theme_id: String,
+    pub applied_silently: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -307,6 +311,8 @@ pub struct InstallThemeRequest {
     pub expected_sha256: String,
     #[serde(default)]
     pub sdk_int: i32,
+    #[serde(default)]
+    pub resolved_activity: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,6 +321,7 @@ pub struct InstallThemeResult {
     pub title: String,
     pub module_count: usize,
     pub locale_status: String,
+    pub applied_silently: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -323,6 +330,8 @@ pub struct ResetStockRequest {
     pub key_dir: String,
     pub staging_dir: String,
     #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
     pub current_theme_id: String,
     #[serde(default)]
     pub last_theme_id: String,
@@ -330,12 +339,15 @@ pub struct ResetStockRequest {
     pub mtz_sha1: String,
     #[serde(default)]
     pub target_locale: String,
+    #[serde(default)]
+    pub resolved_activity: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResetStockResult {
     pub locale_changed_ok: bool,
     pub locale_label: String,
+    pub applied_silently: bool,
 }
 
 fn default_legacy_port() -> i32 {
@@ -776,8 +788,22 @@ pub fn ensure_theme_data_present_via_adb(
     sdk_int: i32,
     theme_id: &str,
 ) -> String {
-    if matches!(is_theme_installed_via_adb(key_dir, theme_id), Some(true)) {
-        return theme_id.to_owned();
+    let desired_id = if bundled_mtz_path.is_file()
+        && let Ok(summary) = inspect_mtz(bundled_mtz_path)
+        && is_safe_theme_id(summary.theme_id.trim())
+    {
+        summary.theme_id.trim().to_owned()
+    } else {
+        theme_id.to_owned()
+    };
+
+    if matches!(is_theme_installed_via_adb(key_dir, &desired_id), Some(true)) {
+        if desired_id != theme_id && is_safe_theme_id(&desired_id) {
+            update_state(state_dir, |state| {
+                state.last_installed_theme_id = desired_id.clone();
+            });
+        }
+        return desired_id;
     }
     if !bundled_mtz_path.is_file() {
         return theme_id.to_owned();
@@ -944,11 +970,8 @@ pub fn begin_restore(req: &BeginRestoreRequest) -> RestoreStepResult {
         }
         let _ = grant_background_guard_exemptions(key_dir, &req.package_name);
 
-        if confirmed.needs_locale_restore() {
-            let _ = ensure_device_locale(key_dir, "vi-VN");
-        }
-
         let mut active_id = theme_id.clone();
+        let mut applied_silently = false;
         if confirmed.needs_theme_restore() {
             active_id = ensure_theme_data_present_via_adb(
                 state_dir,
@@ -959,9 +982,25 @@ pub fn begin_restore(req: &BeginRestoreRequest) -> RestoreStepResult {
                 &theme_id,
             );
             record_apply_triggered(state_dir);
-            if auto_apply_theme_via_adb(key_dir, &active_id, &req.resolved_activity) {
+            applied_silently = silent_apply_theme_via_adb(
+                key_dir,
+                &req.package_name,
+                "apply",
+                &active_id,
+                &req.resolved_activity,
+            );
+            if applied_silently {
+                record_apply_triggered(state_dir);
+            } else if auto_apply_theme_via_adb(key_dir, &active_id, &req.resolved_activity) {
                 wait_until_overlay_active(Path::new(THEME_RUNTIME_DIR), ADB_POLL_TIMEOUT_MS);
             }
+        }
+
+        if confirmed.needs_locale_restore() {
+            if applied_silently {
+                thread::sleep(Duration::from_millis(1_500));
+            }
+            let _ = ensure_device_locale(key_dir, "vi-VN");
         }
 
         return finalize_restore_state(
@@ -1043,11 +1082,23 @@ pub fn prepare_immediate_restore(req: &ImmediateRestoreRequest) -> ImmediateRest
         req.sdk_int,
         &req.theme_id,
     );
-    let _ = ensure_device_locale(key_dir, "vi-VN");
     let _ = grant_background_guard_exemptions(key_dir, &req.package_name);
     record_apply_triggered(state_dir);
+    let applied_silently = silent_apply_theme_via_adb(
+        key_dir,
+        &req.package_name,
+        "apply",
+        &active_theme_id,
+        &req.resolved_activity,
+    );
+    if applied_silently {
+        record_apply_triggered(state_dir);
+        thread::sleep(Duration::from_millis(1_500));
+    }
+    let _ = ensure_device_locale(key_dir, "vi-VN");
     ImmediateRestoreResult {
         theme_id: active_theme_id,
+        applied_silently,
     }
 }
 
@@ -1092,6 +1143,20 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
     }
 
     capture_original_locale_if_needed(state_dir, key_dir);
+    let _ = grant_background_guard_exemptions(key_dir, &req.package_name);
+    let _ = on_theme_installed(state_dir, &prepared.theme_id);
+    let applied_silently = silent_apply_theme_via_adb(
+        key_dir,
+        &req.package_name,
+        "apply",
+        &prepared.theme_id,
+        &req.resolved_activity,
+    );
+    if applied_silently {
+        record_apply_triggered(state_dir);
+        thread::sleep(Duration::from_millis(1_500));
+    }
+
     let locale_status = match ensure_device_locale(key_dir, "vi-VN") {
         Ok(loc_res) if loc_res.exit_code == 0 && loc_res.stdout.contains("LOCALE_ALREADY_SET") => {
             "already_set".to_owned()
@@ -1100,14 +1165,12 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
         _ => "failed".to_owned(),
     };
 
-    let _ = grant_background_guard_exemptions(key_dir, &req.package_name);
-    let _ = on_theme_installed(state_dir, &prepared.theme_id);
-
     Ok(InstallThemeResult {
         theme_id: prepared.theme_id,
         title: prepared.title,
         module_count: prepared.module_count,
         locale_status,
+        applied_silently,
     })
 }
 
@@ -1125,6 +1188,18 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
         } else {
             detail
         });
+    }
+
+    let applied_silently = !req.package_name.trim().is_empty()
+        && silent_apply_theme_via_adb(
+            key_dir,
+            &req.package_name,
+            "reset",
+            "0",
+            &req.resolved_activity,
+        );
+    if applied_silently {
+        thread::sleep(Duration::from_millis(1_500));
     }
 
     let trimmed_locale = req.target_locale.trim();
@@ -1147,6 +1222,7 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
     Ok(ResetStockResult {
         locale_changed_ok,
         locale_label,
+        applied_silently,
     })
 }
 

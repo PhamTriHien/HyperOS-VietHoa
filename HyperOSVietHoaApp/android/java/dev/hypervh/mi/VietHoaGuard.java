@@ -470,7 +470,17 @@ public final class VietHoaGuard {
         }
     }
 
-    public static String prepareImmediateRestore(Context ctx, String themeId) {
+    public static final class ImmediateRestoreOutcome {
+        public final String themeId;
+        public final boolean appliedSilently;
+
+        public ImmediateRestoreOutcome(String themeId, boolean appliedSilently) {
+            this.themeId = themeId;
+            this.appliedSilently = appliedSilently;
+        }
+    }
+
+    public static ImmediateRestoreOutcome prepareImmediateRestore(Context ctx, String themeId) {
         Context appCtx = ctx.getApplicationContext();
         ensureLegacyMigrated(appCtx);
         try {
@@ -483,14 +493,22 @@ public final class VietHoaGuard {
             req.put("staging_dir", getStagingDir(appCtx).getAbsolutePath());
             req.put("theme_id", themeId);
             req.put("sdk_int", Build.VERSION.SDK_INT);
+            req.put(
+                "resolved_activity",
+                ThemeBridge.resolveLocalThemeActivityName(appCtx, themeId)
+            );
             JSONObject res = new JSONObject(
                 NativeThemeEngine.nativeGuardPrepareImmediateRestore(req.toString())
             );
             String resolved = res.optString("theme_id", themeId);
-            return ThemeBridge.isSafeThemeId(resolved) ? resolved : themeId;
+            String finalId = ThemeBridge.isSafeThemeId(resolved) ? resolved : themeId;
+            return new ImmediateRestoreOutcome(
+                finalId,
+                res.optBoolean("applied_silently", false)
+            );
         } catch (Throwable ignored) {
             recordApplyTriggered(appCtx);
-            return themeId;
+            return new ImmediateRestoreOutcome(themeId, false);
         }
     }
 
@@ -522,12 +540,19 @@ public final class VietHoaGuard {
             : "";
         boolean locked = isDeviceLocked(appCtx);
 
+        File bundledMtz;
+        try {
+            bundledMtz = ensureBundledMtzExtracted(appCtx);
+        } catch (Throwable ignored) {
+            bundledMtz = getBundledMtzFile(appCtx);
+        }
+
         try {
             JSONObject req = new JSONObject();
             req.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
             req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
             req.put("package_name", appCtx.getPackageName());
-            req.put("bundled_mtz_path", getBundledMtzFile(appCtx).getAbsolutePath());
+            req.put("bundled_mtz_path", bundledMtz.getAbsolutePath());
             req.put("staging_dir", getStagingDir(appCtx).getAbsolutePath());
             req.put("sdk_int", Build.VERSION.SDK_INT);
             req.put("legacy_adb_port", LocalAdbManager.getLegacyCachedTlsPort(appCtx));
