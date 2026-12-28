@@ -419,11 +419,20 @@ public final class VietHoaGuard {
             req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
             req.put("allow_adb_fallback", allowAdbFallback);
             req.put("system_locale_hint", readSystemLocaleHint(appCtx));
-            req.put("settings_label_hint", readSettingsLabelHint(appCtx));
+            req.put("settings_label_hint", "");
             JSONObject obj = new JSONObject(NativeThemeEngine.nativeGuardInspectLive(req.toString()));
+            String overlayRaw = obj.optString("overlay_state", "UNKNOWN");
+            if ("UNKNOWN".equals(overlayRaw)) {
+                String fallbackLabel = readSettingsLabelHint(appCtx);
+                if (!fallbackLabel.isEmpty()) {
+                    req.put("settings_label_hint", fallbackLabel);
+                    obj = new JSONObject(NativeThemeEngine.nativeGuardInspectLive(req.toString()));
+                    overlayRaw = obj.optString("overlay_state", "UNKNOWN");
+                }
+            }
             String tag = obj.optString("current_locale_tag", "");
             return new LiveStatus(
-                parseOverlayState(obj.optString("overlay_state", "UNKNOWN")),
+                parseOverlayState(overlayRaw),
                 obj.optBoolean("locale_vietnamese", false),
                 tag,
                 obj.optString("current_locale_label", tag),
@@ -497,15 +506,20 @@ public final class VietHoaGuard {
         ensureLegacyMigrated(appCtx);
 
         LocalAdbManager adb = LocalAdbManager.getInstance();
-        LocalAdbManager.State st = adb.getState();
-        if (st != LocalAdbManager.State.READY_TLS && st != LocalAdbManager.State.READY_TCP) {
-            adb.probeWithDiscovery(appCtx, 2500L);
+        LiveStatus preCheck = inspectLiveState(appCtx, false);
+        if (preCheck.needsThemeRestore() || preCheck.needsLocaleRestore()) {
+            LocalAdbManager.State st = adb.getState();
+            if (st != LocalAdbManager.State.READY_TLS && st != LocalAdbManager.State.READY_TCP) {
+                adb.probeWithDiscovery(appCtx, 2500L);
+            }
         }
 
         String targetThemeId = resolveTargetThemeId(appCtx);
         String resolvedAct = ThemeBridge.resolveLocalThemeActivityName(appCtx, targetThemeId);
         String sysLocale = readSystemLocaleHint(appCtx);
-        String settingsLabel = readSettingsLabelHint(appCtx);
+        String settingsLabel = preCheck.overlayState == OverlayState.UNKNOWN
+            ? readSettingsLabelHint(appCtx)
+            : "";
         boolean locked = isDeviceLocked(appCtx);
 
         try {
@@ -540,7 +554,12 @@ public final class VietHoaGuard {
                     finishReq.put("launched", launched);
                     finishReq.put("device_locked", isDeviceLocked(appCtx));
                     finishReq.put("system_locale_hint", readSystemLocaleHint(appCtx));
-                    finishReq.put("settings_label_hint", readSettingsLabelHint(appCtx));
+                    finishReq.put(
+                        "settings_label_hint",
+                        preCheck.overlayState == OverlayState.UNKNOWN
+                            ? readSettingsLabelHint(appCtx)
+                            : ""
+                    );
                     step = new JSONObject(
                         NativeThemeEngine.nativeGuardFinishDirectRestore(finishReq.toString())
                     );
