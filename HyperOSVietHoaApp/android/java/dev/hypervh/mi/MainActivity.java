@@ -1360,8 +1360,8 @@ public final class MainActivity extends Activity {
                 if (appliedSilently) {
                     lastBannerMessage = String.format(
                         Locale.US,
-                        "Đã nạp và áp dụng ngầm \"%s\" (%d thành phần).%s\nĐã bật tự động giữ Việt hoá chạy ngầm.",
-                        title, modules, locNote
+                        "Đã Việt hoá giao diện hệ thống \"%s\" (giữ nguyên hình nền và giao diện gốc).%s\nĐã bật tự động giữ Việt hoá chạy ngầm.",
+                        title, locNote
                     );
                     lastBannerError = false;
                 }
@@ -1615,8 +1615,8 @@ public final class MainActivity extends Activity {
 
         TextView desc = new TextView(this);
         desc.setText(
-            "Gỡ toàn bộ tệp giao diện Việt hoá đã nạp, áp dụng lại chủ đề Mặc định của Xiaomi "
-                + "và đặt ngôn ngữ hệ thống:"
+            "Gỡ lớp chữ Việt hoá hệ thống (giữ nguyên hình nền, biểu tượng và giao diện gốc) "
+                + "và đặt lại ngôn ngữ hệ thống:"
         );
         desc.setTextColor(colorMuted);
         desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -1691,6 +1691,7 @@ public final class MainActivity extends Activity {
                 req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
                 req.put("staging_dir", stagePath);
                 req.put("package_name", appCtx.getPackageName());
+                req.put("sdk_int", Build.VERSION.SDK_INT);
                 req.put("current_theme_id", curId);
                 req.put("last_theme_id", lastId);
                 req.put("mtz_sha1", sha1Copy);
@@ -1726,7 +1727,7 @@ public final class MainActivity extends Activity {
                 globalBusy = false;
                 if (appliedSilently) {
                     lastBannerMessage =
-                        "Đã gỡ tệp giao diện Việt hoá và áp dụng ngầm chủ đề Mặc định của Xiaomi."
+                        "Đã gỡ lớp chữ Việt hoá hệ thống (giữ nguyên hình nền và giao diện gốc)."
                             + localeNote;
                     lastBannerError = false;
                 }

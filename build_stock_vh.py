@@ -57,9 +57,18 @@ CORE_DESC_MODULES = [
     "com.miui.home",
     "com.miui.notification",
     "com.miui.securitycenter",
-    "framework-miui-res",
-    "framework-res",
 ]
+FRAMEWORK_FOLD_TARGETS = frozenset({
+    "com.android.intentresolver",
+    "com.android.permissioncontroller",
+    "com.android.settings",
+    "com.android.systemui",
+    "com.miui.home",
+    "com.miui.packageinstaller",
+    "com.miui.securitycenter",
+})
+FW_FOLD_MAX_ANDROID = 140
+FW_FOLD_MAX_MIUI = 100
 SKIP_BUILD_MODULES: set[str] = set()
 
 BEZIER_BAD_RE = re.compile(r"cubic-bezier\s*\(|khối[- ]bezier", re.IGNORECASE)
@@ -1510,9 +1519,9 @@ FW_MIUI_SKIP_SUBSTRS = (
     "asus",
     "ringtone_",
 )
-FW_MIUI_MAX_STRINGS = 380
+FW_MIUI_MAX_STRINGS = FW_FOLD_MAX_MIUI
 
-FW_RES_MAX_STRINGS = 450
+FW_RES_MAX_STRINGS = FW_FOLD_MAX_ANDROID
 WF_FALLBACK_EXCLUDE = {"framework-res", "framework-miui-res", "com.miui.core", "com.miui.hybrid"}
 WF_FALLBACK_MAX_CAPPED = 300
 SKIP_TIER1_MODULES = {"com.android.camera"}
@@ -1815,13 +1824,26 @@ def cmd_build() -> int:
     (OUTPUT_THEME_DIR / "preview").mkdir(parents=True, exist_ok=True)
     (OUTPUT_THEME_DIR / "rights").mkdir(parents=True, exist_ok=True)
 
+    fallback_mtz_candidates = sorted(
+        (WORK_ROOT / "build").glob("HyperOS_Stock_Full_VH-v*.mtz"),
+        reverse=True,
+    )
     outer_files: dict[str, int] = {"description.xml": 8}
     for src_name, dst_name in STOCK_PREVIEWS:
         remote = f"/product/media/theme/.data/preview/default/{src_name}"
         dst = OUTPUT_THEME_DIR / "preview" / dst_name
         res = subprocess.run([adb, "-s", DEVICE_SERIAL, "pull", remote, str(dst)], capture_output=True, text=True)
         if res.returncode != 0:
-            raise RuntimeError(f"Failed to pull stock preview {remote}: {res.stderr}")
+            extracted_fallback = False
+            arc_name = f"preview/{dst_name}"
+            for cand in fallback_mtz_candidates:
+                with zipfile.ZipFile(cand, "r") as zf:
+                    if arc_name in zf.namelist():
+                        dst.write_bytes(zf.read(arc_name))
+                        extracted_fallback = True
+                        break
+            if not extracted_fallback:
+                raise RuntimeError(f"Failed to pull stock preview {remote}: {res.stderr}")
         outer_files[f"preview/{dst_name}"] = 8
 
     shutil.copy2(WATERFALL_EXTRACTED / "rights" / "MILanProVF.mra", OUTPUT_THEME_DIR / "rights" / "MILanProVF.mra")
@@ -1834,11 +1856,13 @@ def cmd_build() -> int:
     dropped_bad = 0
     dropped_unsafe = 0
 
-    # Fold framework-res (package="android") into framework-miui-res so ThemeResourcesSystem.checkUpdate()
-    # does not trigger HyperOS's mUpdatedTime != mPackageZipFile.checkUpdate() reparse loop in system_server.
+    # Fold framework-res (package="android") and framework-miui-res (package="android.miui") into
+    # interactive ThemeResourcesPackage modules instead of /data/system/theme/framework-miui-res,
+    # avoiding HyperOS's Zygote sMiui mUpdatedTime != zUpd infinite re-parse loop across all processes.
     folded_fw_strings: dict[str, str] = {}
     folded_fw_arrays: dict[str, list[str]] = {}
     pending_fw_miui: tuple[dict[str, str], dict[str, list[str]]] | None = None
+    pending_pkg_modules: dict[str, tuple[dict[str, str], dict[str, list[str]]]] = {}
 
     all_mods = sorted(set(catalog["modules"].keys()) | set(wf_by_mod.keys()) | set(wf_arrays.keys()))
     for mod in all_mods:
@@ -2091,6 +2115,18 @@ def cmd_build() -> int:
             pending_fw_miui = (out_strings, out_arrays)
             continue
 
+        pending_pkg_modules[mod] = (out_strings, out_arrays)
+
+    extra_fw_blocks: list[tuple[dict[str, str], dict[str, list[str]], str | None]] = []
+    if pending_fw_miui is not None:
+        miui_s, miui_a = pending_fw_miui
+        if miui_s or miui_a:
+            extra_fw_blocks.append((miui_s, miui_a, "android.miui"))
+    if folded_fw_strings or folded_fw_arrays:
+        extra_fw_blocks.append((folded_fw_strings, folded_fw_arrays, "android"))
+
+    for mod, (out_strings, out_arrays) in pending_pkg_modules.items():
+        mod_extra = extra_fw_blocks if mod in FRAMEWORK_FOLD_TARGETS else None
         mod_dir = OUTPUT_THEME_DIR / mod
         _write_theme_values_xml(
             mod_dir / "theme_values.xml",
@@ -2098,6 +2134,7 @@ def cmd_build() -> int:
             out_strings,
             out_arrays,
             None,
+            mod_extra,
         )
         _write_theme_values_xml(
             mod_dir / "nightmode" / "theme_values.xml",
@@ -2105,6 +2142,7 @@ def cmd_build() -> int:
             out_strings,
             out_arrays,
             None,
+            mod_extra,
         )
         manifest_inner[mod] = {
             "compress_type": 8,
@@ -2116,37 +2154,6 @@ def cmd_build() -> int:
         }
         total_strings += len(out_strings)
         total_arrays += len(out_arrays)
-
-    if pending_fw_miui is not None or folded_fw_strings or folded_fw_arrays:
-        miui_s, miui_a = pending_fw_miui if pending_fw_miui is not None else ({}, {})
-        extra_blocks = [(folded_fw_strings, folded_fw_arrays, "android")] if (folded_fw_strings or folded_fw_arrays) else []
-        mod_dir = OUTPUT_THEME_DIR / "framework-miui-res"
-        _write_theme_values_xml(
-            mod_dir / "theme_values.xml",
-            "LightTemplate",
-            miui_s,
-            miui_a,
-            "android.miui",
-            extra_blocks,
-        )
-        _write_theme_values_xml(
-            mod_dir / "nightmode" / "theme_values.xml",
-            "DarkTemplate",
-            miui_s,
-            miui_a,
-            "android.miui",
-            extra_blocks,
-        )
-        manifest_inner["framework-miui-res"] = {
-            "compress_type": 8,
-            "dirs": ["nightmode/"],
-            "compress_types": {
-                "theme_values.xml": 8,
-                "nightmode/theme_values.xml": 8,
-            },
-        }
-        total_strings += len(miui_s) + len(folded_fw_strings)
-        total_arrays += len(miui_a) + len(folded_fw_arrays)
 
     # description.xml
     mod_ver_str = "".join(f"{m}:0.0.1;" for m in CORE_DESC_MODULES if m in manifest_inner)

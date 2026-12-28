@@ -15,8 +15,9 @@ use crate::adb_session::{
     probe_session, set_device_locale, silent_apply_theme_via_adb,
 };
 use crate::mtz_importer::{
-    build_install_script, build_install_script_with_extras, build_reset_script, inspect_mtz,
-    prepare_theme_data, prepare_theme_data_verified,
+    build_install_script, build_install_script_with_extras, build_reset_script,
+    build_stage_only_script, inspect_mtz, prepare_system_reset_stub, prepare_theme_data,
+    prepare_theme_data_verified,
 };
 
 pub const GUARD_STATE_FILE: &str = "guard_state.json";
@@ -29,14 +30,15 @@ pub const THEME_RUNTIME_DIR: &str = "/data/system/theme";
 const CORE_THEME_PROBES: &[&str] = &[
     "com.android.settings",
     "com.android.systemui",
+    "com.miui.securitycenter",
+    "miui.systemui.plugin",
     "framework-res",
     "framework-miui-res",
-    "com.miui.home",
 ];
 const CRITICAL_THEME_PROBES: &[&str] = &[
     "com.android.settings",
     "com.android.systemui",
-    "framework-miui-res",
+    "com.miui.securitycenter",
 ];
 const THEME_DIR_MARKERS: &[&str] = &["rights", "fonts", "compatibility-v12", "ai_icon"];
 const VIETNAMESE_CHARS: &str =
@@ -332,6 +334,8 @@ pub struct ResetStockRequest {
     pub staging_dir: String,
     #[serde(default)]
     pub package_name: String,
+    #[serde(default)]
+    pub sdk_int: i32,
     #[serde(default)]
     pub current_theme_id: String,
     #[serde(default)]
@@ -1222,6 +1226,28 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
     let state_dir = Path::new(&req.state_dir);
     let key_dir = Path::new(&req.key_dir);
     let staging_dir = Path::new(&req.staging_dir);
+    let pkg = req.package_name.trim();
+
+    // Try system-only Mix reset first so wallpaper, icons, lockscreen, and launcher stay untouched.
+    let mut applied_silently = false;
+    if !pkg.is_empty() {
+        let (platform, adapter) = detect_device_theme_profile(key_dir, req.sdk_int);
+        if let Ok(stub) = prepare_system_reset_stub(staging_dir, platform, &adapter) {
+            let stage_sh = build_stage_only_script(&stub.staging_data_dir);
+            if let Ok((stage_res, _)) = crate::adb_session::exec_session(key_dir, &stage_sh)
+                && stage_res.exit_code == 0
+                && stage_res.stdout.contains("STAGE_OK")
+            {
+                applied_silently = silent_apply_theme_via_adb(
+                    key_dir,
+                    pkg,
+                    "reset",
+                    &stub.theme_id,
+                    &req.resolved_activity,
+                );
+            }
+        }
+    }
 
     let script = build_reset_script(&req.current_theme_id, &req.last_theme_id, &req.mtz_sha1);
     let (res, _) = crate::adb_session::exec_session(key_dir, &script)?;
@@ -1234,16 +1260,17 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
         });
     }
 
-    let applied_silently = !req.package_name.trim().is_empty()
-        && silent_apply_theme_via_adb(
+    if !applied_silently && !pkg.is_empty() {
+        applied_silently = silent_apply_theme_via_adb(
             key_dir,
-            &req.package_name,
+            pkg,
             "reset",
             "0",
             &req.resolved_activity,
         );
+    }
     if applied_silently {
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(350));
     }
 
     let trimmed_locale = req.target_locale.trim();
@@ -1380,10 +1407,13 @@ mod tests {
         assert_eq!(detect_overlay_in_dir(&dir), OVERLAY_ACTIVE);
 
         fs::remove_file(dir.join("com.android.settings")).expect("rm");
-        fs::write(dir.join("com.miui.home"), b"x").expect("write");
+        fs::write(dir.join("com.miui.home"), b"empty-reset-placeholder").expect("write");
         assert_eq!(detect_overlay_in_dir(&dir), OVERLAY_LOST);
 
-        fs::write(dir.join("framework-miui-res"), b"y").expect("write");
+        fs::write(dir.join("miui.systemui.plugin"), b"x").expect("write");
+        assert_eq!(detect_overlay_in_dir(&dir), OVERLAY_LOST);
+
+        fs::write(dir.join("com.miui.securitycenter"), b"y").expect("write");
         assert_eq!(detect_overlay_in_dir(&dir), OVERLAY_ACTIVE);
 
         let missing = dir.join("does_not_exist");

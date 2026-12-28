@@ -16,6 +16,24 @@ const ZIP_EOCD_MAGIC: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const THEME_PLATFORM: u32 = 17;
 const DEFAULT_ADAPTER_VERSION: &str = "4.0";
 const DEFAULT_FONT_WEIGHT: &str = "250,300,350,405,440,500,580,640,730,800";
+const EMPTY_SHA1: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+const SYSTEM_RESET_SEED: &str = "hypervh:system-only-reset:v1";
+const SYSTEM_RESET_ZERO_CODES: &[&str] = &[
+    "framework",
+    "statusbar",
+    "miui.systemui.plugin",
+    "contact",
+    "mms",
+    "com.android.settings",
+];
+// Packages whose names share prefixes with system components (skipped by ThemeManager's
+// thirdapp cleanup) plus com.miui.home (which triggers thirdapp cleanup for all ~158 other apps).
+const SYSTEM_RESET_EMPTY_ZIP_CODES: &[&str] = &[
+    "com.miui.home",
+    "com.android.contactspicker",
+    "com.android.settings.intelligence",
+    "com.android.systemui.accessibility.accessibilitymenu",
+];
 const SYSTEM_THEME_CONTENT_PREFIX: &str = "/system/../storage/emulated/0/Android/data/com.android.thememanager/files/MIUI/theme/.data/content/theme/";
 const LEGACY_V100_THEME_ID: &str = "c0c05659-cb18-4fe4-943f-43d61bfd6450";
 const LEGACY_V101_DRAFT_THEME_ID: &str = "7681960a-f916-482d-bed0-343abc1f8e17";
@@ -28,6 +46,7 @@ const LEGACY_V102_PREV4_THEME_ID: &str = "9a57e7b0-57dd-45ef-aa15-e93d4c8f7386";
 const LEGACY_V102_THEME_ID: &str = "d36e80f6-2c92-479d-b946-985197c3e68c";
 const LEGACY_V103_THEME_ID: &str = "1fdb56cb-594d-4d0d-8beb-e0753676272c";
 const LEGACY_V103_MTZ_SHA1: &str = "52164775db6c62e32d7a38087fe6507636ee3c36";
+const LEGACY_V1010_THEME_ID: &str = "43196605-1ec7-4639-9be3-371ce72850c9";
 
 const LEGACY_INSTALL_CLEANUP_IDS: &[&str] = &[
     LEGACY_V100_THEME_ID,
@@ -40,6 +59,7 @@ const LEGACY_INSTALL_CLEANUP_IDS: &[&str] = &[
     LEGACY_V102_PREV4_THEME_ID,
     LEGACY_V102_THEME_ID,
     LEGACY_V103_THEME_ID,
+    LEGACY_V1010_THEME_ID,
 ];
 
 const LEGACY_ACCESSIBILITY_CLEANUP_SH: &str = "\
@@ -259,6 +279,10 @@ fn safe_basename(entry_name: &str) -> Option<&str> {
     entry_name.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+pub fn system_reset_theme_id() -> String {
+    deterministic_uuid(SYSTEM_RESET_SEED)
+}
+
 pub fn map_resource_code(entry_name: &str) -> &str {
     match entry_name {
         "framework-res" => "framework",
@@ -266,7 +290,8 @@ pub fn map_resource_code(entry_name: &str) -> &str {
         "com.android.systemui" => "statusbar",
         "com.android.contacts" => "contact",
         "com.android.mms" => "mms",
-        "com.miui.home" => "launcher",
+        // Keep com.miui.home as a system package code so it applies via thirdapp (Bit 4)
+        // without enabling Bit 2 (Home screen / Wallpaper) in ThemeManager's Mix dialog.
         other => other,
     }
 }
@@ -491,6 +516,47 @@ fn build_sub_mrm(
     }
 }
 
+fn build_empty_theme_values_zip() -> Result<Vec<u8>, String> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("theme_values.xml", opts)
+            .map_err(|e| format!("Lỗi tạo tệp đặt lại hệ thống: {e}"))?;
+        zw.write_all(b"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<MIUI_Theme_Values/>\n")
+            .map_err(|e| format!("Lỗi ghi tệp đặt lại hệ thống: {e}"))?;
+        zw.finish()
+            .map_err(|e| format!("Lỗi đóng gói tệp đặt lại hệ thống: {e}"))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn write_zero_sub_resource(
+    data_dir: &Path,
+    code: &str,
+    sub_id: &str,
+    meta: &ThemeMeta<'_>,
+) -> Result<ResourceRef, String> {
+    write_bytes(
+        &data_dir.join("content").join(code).join(format!("{sub_id}.mrc")),
+        &[],
+    )?;
+    let mrm = build_sub_mrm(sub_id, meta, EMPTY_SHA1, 0, None);
+    let mrm_json = serde_json::to_vec(&mrm)
+        .map_err(|e| format!("Lỗi tạo metadata module {code}: {e}"))?;
+    write_bytes(
+        &data_dir.join("meta").join(code).join(format!("{sub_id}.mrm")),
+        &mrm_json,
+    )?;
+    Ok(ResourceRef {
+        local_id: sub_id.to_owned(),
+        resource_code: code.to_owned(),
+        extra_meta: BTreeMap::new(),
+        meta_path: None,
+        content_path: None,
+    })
+}
+
 pub fn prepare_theme_data(
     mtz_path: &Path,
     staging_root: &Path,
@@ -674,6 +740,15 @@ pub fn prepare_theme_data_verified(
         }
     }
 
+    // ThemeManager's ApplyThemeTask reads themeVersion from the framework sub-resource
+    // so MIUIXCompatUtil permits System overlays, while skipping 0-byte EMPTY_SHA1 copies.
+    if !sub_resources.iter().any(|r| r.resource_code == "framework") {
+        let fw_id = deterministic_uuid(&format!("sub:framework:empty:{mtz_sha1}"));
+        let fw_ref = write_zero_sub_resource(&data_dir, "framework", &fw_id, &theme_meta)?;
+        sub_resources.insert(0, fw_ref);
+        files_written += 2;
+    }
+
     // Write a 0-byte marker at content/theme/<theme_id>.mrc matching ThemeManager's
     // local theme format; contentPath uses the /system/../ traversal so DrmService.q()
     // resolves locally as DRM_SUCCESS instead of hitting Xiaomi's online DRM server.
@@ -761,6 +836,167 @@ pub fn prepare_theme_data_verified(
         mtz_sha256,
         mtz_sha1,
     })
+}
+
+pub fn prepare_system_reset_stub(
+    staging_root: &Path,
+    target_platform: u32,
+    target_adapter: &str,
+) -> Result<PreparedTheme, String> {
+    let (platform, adapter_version) = resolve_device_profile(target_platform, target_adapter);
+    let reset_id = system_reset_theme_id();
+    let data_dir = staging_root.join("reset_data");
+    if data_dir.exists() {
+        fs::remove_dir_all(&data_dir).map_err(|e| format!("Không dọn được thư mục tạm: {e}"))?;
+    }
+    fs::create_dir_all(data_dir.join("meta").join("theme"))
+        .map_err(|e| format!("Không tạo được meta/theme: {e}"))?;
+    fs::create_dir_all(data_dir.join("content").join("theme"))
+        .map_err(|e| format!("Không tạo được content/theme: {e}"))?;
+    fs::create_dir_all(data_dir.join("preview").join("theme").join(&reset_id))
+        .map_err(|e| format!("Không tạo được preview/theme: {e}"))?;
+    fs::create_dir_all(data_dir.join("rights").join("theme"))
+        .map_err(|e| format!("Không tạo được rights/theme: {e}"))?;
+
+    let title = "System Text Reset";
+    let version = "1.0";
+    let author = "HyperOS";
+    let theme_meta = ThemeMeta {
+        theme_id: &reset_id,
+        version,
+        title,
+        author,
+        platform,
+        adapter_version: &adapter_version,
+    };
+
+    let mut sub_resources: Vec<ResourceRef> =
+        Vec::with_capacity(SYSTEM_RESET_ZERO_CODES.len() + SYSTEM_RESET_EMPTY_ZIP_CODES.len());
+    let mut files_written = 0usize;
+
+    for code in SYSTEM_RESET_ZERO_CODES {
+        let sub_id = deterministic_uuid(&format!("reset-sub:{code}:{reset_id}"));
+        let sub_ref = write_zero_sub_resource(&data_dir, code, &sub_id, &theme_meta)?;
+        sub_resources.push(sub_ref);
+        files_written += 2;
+    }
+
+    // Empty <MIUI_Theme_Values/> zips clear prefix-matched packages and trigger ThemeManager's
+    // thirdapp cleanup loop (removing all other system overlays) without touching wallpaper/icons.
+    let empty_zip = build_empty_theme_values_zip()?;
+    let empty_hash = sha1_hex(&empty_zip);
+    for code in SYSTEM_RESET_EMPTY_ZIP_CODES {
+        let sub_id = deterministic_uuid(&format!("reset-sub:{code}:{reset_id}"));
+        write_bytes(
+            &data_dir.join("content").join(code).join(format!("{sub_id}.mrc")),
+            &empty_zip,
+        )?;
+        let sub_mrm = build_sub_mrm(&sub_id, &theme_meta, &empty_hash, empty_zip.len() as u64, None);
+        let sub_mrm_json = serde_json::to_vec(&sub_mrm)
+            .map_err(|e| format!("Lỗi tạo metadata đặt lại {code}: {e}"))?;
+        write_bytes(
+            &data_dir.join("meta").join(code).join(format!("{sub_id}.mrm")),
+            &sub_mrm_json,
+        )?;
+        sub_resources.push(ResourceRef {
+            local_id: sub_id,
+            resource_code: (*code).to_owned(),
+            extra_meta: BTreeMap::new(),
+            meta_path: None,
+            content_path: None,
+        });
+        files_written += 2;
+    }
+
+    write_bytes(
+        &data_dir
+            .join("content")
+            .join("theme")
+            .join(format!("{reset_id}.mrc")),
+        &[],
+    )?;
+    files_written += 1;
+
+    let mut empty_list = BTreeMap::new();
+    empty_list.insert("fallback".to_owned(), Vec::new());
+
+    let theme_mrm = MrmManifest {
+        local_id: reset_id.clone(),
+        online_id: None,
+        assembly_id: reset_id.clone(),
+        product_id: None,
+        hash: empty_hash.clone(),
+        platform,
+        size: empty_zip.len() as u64,
+        updated_time: 0,
+        version: version.to_owned(),
+        authors: locale_map(author),
+        designers: locale_map(author),
+        titles: locale_map(title),
+        descriptions: locale_map(""),
+        built_in_thumbnails: empty_list.clone(),
+        built_in_previews: empty_list,
+        thumbnails: Vec::new(),
+        previews: Vec::new(),
+        parent_resources: Vec::new(),
+        sub_resources,
+        extra_meta: BTreeMap::new(),
+        meta_path: None,
+        content_path: Some(format!("{SYSTEM_THEME_CONTENT_PREFIX}{reset_id}.mrc")),
+        rights_path: None,
+        screen_ratio: None,
+        support_home_search_bar: false,
+        package_version: None,
+        package_name: None,
+        official_icons: false,
+        sub_resource_type: None,
+        is_rear_screen_editable: false,
+        is_third_parties: false,
+        support_aon: false,
+        wallpaper_style: 0,
+        is_single_resource: false,
+        icons_count: None,
+        font_weight: Some(DEFAULT_FONT_WEIGHT.to_owned()),
+        price: -1,
+        is_back_up_version: false,
+        theme_type: 0,
+        is_rear_screen_need_login: false,
+        miui_adapter_version: Some(adapter_version),
+    };
+    let theme_mrm_json = serde_json::to_vec(&theme_mrm)
+        .map_err(|e| format!("Lỗi tạo metadata đặt lại: {e}"))?;
+    write_bytes(
+        &data_dir
+            .join("meta")
+            .join("theme")
+            .join(format!("{reset_id}.mrm")),
+        &theme_mrm_json,
+    )?;
+    files_written += 1;
+
+    Ok(PreparedTheme {
+        theme_id: reset_id,
+        title: title.to_owned(),
+        module_count: SYSTEM_RESET_ZERO_CODES.len() + SYSTEM_RESET_EMPTY_ZIP_CODES.len(),
+        files_written,
+        staging_data_dir: data_dir.to_string_lossy().into_owned(),
+        mtz_sha256: sha256_bytes_hex(&empty_zip),
+        mtz_sha1: empty_hash,
+    })
+}
+
+pub fn build_stage_only_script(staging_data_dir: &str) -> String {
+    let src_data = sh_quote(staging_data_dir);
+    format!(
+        "set -e\n\
+         DEST='/sdcard/Android/data/com.android.thememanager/files/MIUI/theme/.data'\n\
+         SRC_DATA={src_data}\n\
+         mkdir -p \"$DEST/meta\" \"$DEST/content\" \"$DEST/preview\" \"$DEST/rights\"\n\
+         chmod -R a+rX \"$SRC_DATA\" 2>/dev/null || true\n\
+         cp -rf \"$SRC_DATA\"/. \"$DEST\"/\n\
+         am force-stop com.android.thememanager 2>/dev/null || true\n\
+         echo 'STAGE_OK'\n"
+    )
 }
 
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<bool, String> {
@@ -851,7 +1087,8 @@ pub fn build_reset_script(current_theme_id: &str, last_theme_id: &str, mtz_sha1:
     if is_safe_theme_id(LEGACY_V103_THEME_ID) {
         push_unique_lower(&mut theme_ids, LEGACY_V103_THEME_ID);
     }
-    for candidate in [current_theme_id.trim(), last_theme_id.trim()] {
+    let reset_stub_id = system_reset_theme_id();
+    for candidate in [current_theme_id.trim(), last_theme_id.trim(), reset_stub_id.as_str()] {
         if is_safe_theme_id(candidate) {
             push_unique_lower(&mut theme_ids, candidate);
         }
@@ -1048,8 +1285,96 @@ mod tests {
         assert_eq!(map_resource_code("com.android.systemui"), "statusbar");
         assert_eq!(map_resource_code("com.android.contacts"), "contact");
         assert_eq!(map_resource_code("com.android.mms"), "mms");
-        assert_eq!(map_resource_code("com.miui.home"), "launcher");
+        assert_eq!(map_resource_code("com.miui.home"), "com.miui.home");
         assert_eq!(map_resource_code("com.android.settings"), "com.android.settings");
+    }
+
+    #[test]
+    fn test_framework_marker_injection_and_system_reset_stub() {
+        let base = std::env::temp_dir().join(format!("hyper_vh_mix_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir base");
+
+        let mtz_path = base.join("no_fw.mtz");
+        let f = File::create(&mtz_path).expect("create mtz");
+        let mut outer = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        outer.start_file("description.xml", opts).expect("desc");
+        outer
+            .write_all(b"<MIUI-Theme><title>NoFW</title><version>1.0</version><uiVersion>17</uiVersion></MIUI-Theme>")
+            .expect("write desc");
+        let mut inner_buf = Cursor::new(Vec::new());
+        {
+            let mut inner = ZipWriter::new(&mut inner_buf);
+            inner.start_file("theme_values.xml", opts).expect("xml");
+            inner
+                .write_all(b"<MIUI_Theme_Values><string name=\"ok\">OK</string></MIUI_Theme_Values>")
+                .expect("write xml");
+            inner.finish().expect("finish inner");
+        }
+        outer.start_file("com.miui.home", opts).expect("home");
+        outer.write_all(&inner_buf.into_inner()).expect("write home");
+        outer.finish().expect("finish outer");
+
+        let prepared = prepare_theme_data(&mtz_path, &base.join("staging"), 17, "4.0").expect("prep");
+        let theme_mrm: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(&prepared.staging_data_dir)
+                    .join("meta")
+                    .join("theme")
+                    .join(format!("{}.mrm", prepared.theme_id)),
+            )
+            .expect("read mrm"),
+        )
+        .expect("json");
+        let subs = theme_mrm["subResources"].as_array().expect("subResources");
+        assert_eq!(subs[0]["resourceCode"], "framework");
+        assert_eq!(subs[1]["resourceCode"], "com.miui.home");
+        let fw_id = subs[0]["localId"].as_str().expect("fw id");
+        let fw_mrm: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(&prepared.staging_data_dir)
+                    .join("meta")
+                    .join("framework")
+                    .join(format!("{fw_id}.mrm")),
+            )
+            .expect("read fw mrm"),
+        )
+        .expect("fw json");
+        assert_eq!(fw_mrm["hash"], EMPTY_SHA1);
+        assert_eq!(fw_mrm["size"], 0);
+
+        let stub = prepare_system_reset_stub(&base.join("staging_reset"), 17, "4.0").expect("stub");
+        assert_eq!(stub.theme_id, system_reset_theme_id());
+        let stub_mrm: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(&stub.staging_data_dir)
+                    .join("meta")
+                    .join("theme")
+                    .join(format!("{}.mrm", stub.theme_id)),
+            )
+            .expect("read stub mrm"),
+        )
+        .expect("stub json");
+        let stub_codes: Vec<&str> = stub_mrm["subResources"]
+            .as_array()
+            .expect("stub subs")
+            .iter()
+            .filter_map(|v| v["resourceCode"].as_str())
+            .collect();
+        assert_eq!(stub_codes[0], "framework");
+        assert!(stub_codes.contains(&"com.android.settings"));
+        assert!(stub_codes.contains(&"com.android.contactspicker"));
+        assert!(stub_codes.contains(&"com.miui.home"));
+        assert!(!stub_codes.contains(&"launcher"));
+
+        let reset_sh = build_reset_script("", "", "");
+        assert!(reset_sh.contains(&stub.theme_id));
+
+        let stage_sh = build_stage_only_script(&stub.staging_data_dir);
+        assert!(stage_sh.contains("STAGE_OK"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

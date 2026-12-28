@@ -497,6 +497,8 @@ pub fn is_theme_installed_via_adb(key_dir: &Path, theme_id: &str) -> Option<bool
 pub fn is_theme_overlay_active_via_adb(key_dir: &Path) -> Option<bool> {
     let cmd = "if [ -s /data/system/theme/com.android.settings ] \
         || [ -s /data/system/theme/com.android.systemui ] \
+        || [ -s /data/system/theme/miui.systemui.plugin ] \
+        || [ -s /data/system/theme/com.miui.securitycenter ] \
         || [ -s /data/system/theme/framework-miui-res ] \
         || [ -s /data/system/theme/framework-res ]; then echo ACTIVE; else echo LOST; fi";
     let (res, _) = exec_session(key_dir, cmd).ok()?;
