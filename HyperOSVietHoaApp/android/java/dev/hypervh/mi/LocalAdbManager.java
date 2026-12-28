@@ -13,8 +13,12 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 public final class LocalAdbManager {
@@ -54,10 +58,12 @@ public final class LocalAdbManager {
     private static final LocalAdbManager INSTANCE = new LocalAdbManager();
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final CopyOnWriteArraySet<Listener> listeners = new CopyOnWriteArraySet<>();
+    private final AtomicBoolean uiDiscoveryActive = new AtomicBoolean(false);
     private volatile State state = State.DISCONNECTED;
     private volatile int activePort = -1;
     private volatile int discoveredTlsPort = -1;
-    private volatile Listener listener;
+    private volatile CountDownLatch discoveryLatch;
 
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener discoveryListener;
@@ -92,9 +98,11 @@ public final class LocalAdbManager {
         this.state = newState;
         this.activePort = port;
         if (changed) {
-            Listener cb = this.listener;
-            if (cb != null) {
-                cb.onStateChanged(newState);
+            for (Listener cb : listeners) {
+                try {
+                    cb.onStateChanged(newState);
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -158,19 +166,70 @@ public final class LocalAdbManager {
 
     public void start(Context ctx, Listener cb) {
         final Context appCtx = ctx.getApplicationContext();
-        this.listener = cb;
+        if (cb != null) {
+            listeners.add(cb);
+        }
+        uiDiscoveryActive.set(true);
         startNsdDiscovery(appCtx);
         probeAsync(appCtx);
     }
 
-    public void stop() {
-        this.listener = null;
-        stopNsdDiscovery();
+    public void stop(Listener cb) {
+        if (cb != null) {
+            listeners.remove(cb);
+        }
+        uiDiscoveryActive.set(false);
+        if (discoveryLatch == null) {
+            stopNsdDiscovery();
+        }
+    }
+
+    public void addObserver(Listener cb) {
+        if (cb != null) {
+            listeners.add(cb);
+        }
+    }
+
+    public void removeObserver(Listener cb) {
+        if (cb != null) {
+            listeners.remove(cb);
+        }
     }
 
     public void probeAsync(Context ctx) {
         final Context appCtx = ctx.getApplicationContext();
         executor.execute(() -> probeBlocking(appCtx));
+    }
+
+    public State probeNow(Context ctx) {
+        return probeBlocking(ctx.getApplicationContext());
+    }
+
+    public State probeWithDiscovery(Context ctx, long discoveryWaitMs) {
+        Context appCtx = ctx.getApplicationContext();
+        State immediate = probeBlocking(appCtx);
+        if (immediate == State.READY_TLS || immediate == State.READY_TCP) {
+            return immediate;
+        }
+        long waitMs = Math.max(500L, Math.min(discoveryWaitMs, 6000L));
+        boolean startedBurst = false;
+        CountDownLatch latch = new CountDownLatch(1);
+        discoveryLatch = latch;
+        try {
+            if (!discovering) {
+                startNsdDiscovery(appCtx);
+                startedBurst = true;
+            }
+            latch.await(waitMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            discoveryLatch = null;
+            if (startedBurst && !uiDiscoveryActive.get()) {
+                stopNsdDiscovery();
+            }
+        }
+        return probeBlocking(appCtx);
     }
 
     private State probeBlocking(Context appCtx) {
@@ -262,7 +321,7 @@ public final class LocalAdbManager {
         String keyDir = getKeyDir(appCtx).getAbsolutePath();
         int port = activePort;
         if (port <= 0 || (state != State.READY_TLS && state != State.READY_TCP)) {
-            State refreshed = probeBlocking(appCtx);
+            State refreshed = probeWithDiscovery(appCtx, 2500L);
             port = activePort;
             if (refreshed != State.READY_TLS && refreshed != State.READY_TCP) {
                 throw new IllegalStateException("Chưa kết nối được Gỡ lỗi nội bộ.");
@@ -272,8 +331,8 @@ public final class LocalAdbManager {
         String raw = NativeThemeEngine.nativeAdbExec(keyDir, LOOPBACK, port, command);
         JSONObject obj = new JSONObject(raw);
         if (!obj.optBoolean("ok", false)) {
-            // Port may have rotated; re-probe once before failing.
-            State refreshed = probeBlocking(appCtx);
+            // Port may have rotated; re-probe with short NSD burst once before failing.
+            State refreshed = probeWithDiscovery(appCtx, 2500L);
             int retryPort = activePort;
             if ((refreshed == State.READY_TLS || refreshed == State.READY_TCP) && retryPort > 0) {
                 raw = NativeThemeEngine.nativeAdbExec(keyDir, LOOPBACK, retryPort, command);
@@ -369,7 +428,13 @@ public final class LocalAdbManager {
                     if (isLocalAddress(updated.getHostAddresses()) && updated.getPort() > 0) {
                         trackedServiceInfo = updated;
                         discoveredTlsPort = updated.getPort();
-                        probeAsync(appCtx);
+                        CountDownLatch latch = discoveryLatch;
+                        if (latch != null) {
+                            latch.countDown();
+                        }
+                        if (uiDiscoveryActive.get()) {
+                            probeAsync(appCtx);
+                        }
                     }
                 }
 
@@ -403,7 +468,13 @@ public final class LocalAdbManager {
                     if (isLocalAddress(resolved.getHost()) && resolved.getPort() > 0) {
                         trackedServiceInfo = resolved;
                         discoveredTlsPort = resolved.getPort();
-                        probeAsync(appCtx);
+                        CountDownLatch latch = discoveryLatch;
+                        if (latch != null) {
+                            latch.countDown();
+                        }
+                        if (uiDiscoveryActive.get()) {
+                            probeAsync(appCtx);
+                        }
                     }
                 }
             });

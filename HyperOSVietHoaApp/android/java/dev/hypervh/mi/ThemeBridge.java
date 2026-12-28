@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -16,6 +17,10 @@ public final class ThemeBridge {
     public static final String DEFAULT_THEME_ID = "0";
     private static final Pattern BCP47_PATTERN =
         Pattern.compile("^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$");
+    private static final Pattern SAFE_THEME_ID_PATTERN =
+        Pattern.compile("^[0-9A-Fa-f-]{1,64}$");
+    private static final Pattern SAFE_COMPONENT_PATTERN =
+        Pattern.compile("^[A-Za-z0-9_.$]{1,192}$");
 
     public enum Status {
         READY_ADB_TLS,
@@ -126,10 +131,28 @@ public final class ThemeBridge {
         return openThemeManager(ctx, null);
     }
 
-    private static boolean launchLocalThemeUri(Context ctx, String themeId, boolean autoApply) {
-        if (themeId == null || themeId.trim().isEmpty()) {
+    public static boolean isSafeThemeId(String themeId) {
+        if (themeId == null) {
             return false;
         }
+        String trimmed = themeId.trim();
+        if (!SAFE_THEME_ID_PATTERN.matcher(trimmed).matches()) {
+            return false;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch != '-') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSafeComponentName(String name) {
+        return name != null && SAFE_COMPONENT_PATTERN.matcher(name).matches();
+    }
+
+    private static Intent buildLocalThemeIntent(String themeId, boolean autoApply) {
         Intent intent = new Intent(
             Intent.ACTION_VIEW,
             Uri.parse("ViewLocalResource://view.local.resource#" + themeId.trim())
@@ -140,12 +163,150 @@ public final class ThemeBridge {
         intent.putExtra("REQUEST_RESOURCE_CODE", "theme");
         intent.putExtra("REQUEST_SOURCE_TYPE", 1);
         intent.putExtra("REQUEST_APPLY_EVENT", autoApply);
+        return intent;
+    }
+
+    private static boolean launchLocalThemeUri(Context ctx, String themeId, boolean autoApply) {
+        if (!isSafeThemeId(themeId)) {
+            return false;
+        }
+        Intent intent = buildLocalThemeIntent(themeId, autoApply);
         ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
         if (resolved == null) {
             return false;
         }
         ctx.startActivity(intent);
         return true;
+    }
+
+    public static boolean autoApplyThemeViaAdb(Context ctx, String themeId) {
+        if (!isSafeThemeId(themeId)) {
+            return false;
+        }
+        String safeId = themeId.trim();
+        Intent intent = buildLocalThemeIntent(safeId, true);
+        ResolveInfo resolved = ctx.getPackageManager().resolveActivity(intent, 0);
+        String targetFlag;
+        if (resolved != null
+            && resolved.activityInfo != null
+            && THEME_MANAGER_PKG.equals(resolved.activityInfo.packageName)
+            && isSafeComponentName(resolved.activityInfo.name)) {
+            targetFlag = "-n '" + THEME_MANAGER_PKG + "/" + resolved.activityInfo.name + "'";
+        } else {
+            targetFlag = "-p '" + THEME_MANAGER_PKG + "'";
+        }
+        String cmd = "am start "
+            + "-a android.intent.action.VIEW "
+            + "-c android.intent.category.DEFAULT "
+            + "-d 'ViewLocalResource://view.local.resource#" + safeId + "' "
+            + targetFlag + " "
+            + "-f 0x14000000 "
+            + "--es REQUEST_RESOURCE_CODE theme "
+            + "--ei REQUEST_SOURCE_TYPE 1 "
+            + "--ez REQUEST_APPLY_EVENT true";
+        try {
+            ExecResult r = execPrivileged(ctx, cmd);
+            String combined = ((r.stdout != null ? r.stdout : "") + "\n" + (r.stderr != null ? r.stderr : ""));
+            return r.exitCode == 0
+                && !combined.contains("Error:")
+                && !combined.contains("Exception");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean dismissThemeDetailIfForegroundViaAdb(Context ctx) {
+        String cmd = "focus=$(dumpsys window displays 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4); "
+            + "case \"$focus\" in "
+            + "*com.android.thememanager*ThemeDetailActivity*) input keyevent 4; echo DISMISSED ;; "
+            + "*) echo SKIPPED ;; "
+            + "esac";
+        try {
+            ExecResult r = execPrivileged(ctx, cmd);
+            return r.exitCode == 0 && r.stdout != null && r.stdout.contains("DISMISSED");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static Boolean isThemeInstalledOnDeviceViaAdb(Context ctx, String themeId) {
+        if (!isSafeThemeId(themeId)) {
+            return null;
+        }
+        String safeId = themeId.trim();
+        String cmd = "if [ -s '/sdcard/Android/data/com.android.thememanager/files/MIUI/theme/.data/meta/theme/"
+            + safeId + ".mrm' ]; then echo FOUND; else echo MISSING; fi";
+        try {
+            ExecResult r = execPrivileged(ctx, cmd);
+            if (r.exitCode == 0 && r.stdout != null) {
+                if (r.stdout.contains("FOUND")) {
+                    return Boolean.TRUE;
+                }
+                if (r.stdout.contains("MISSING")) {
+                    return Boolean.FALSE;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    public static Boolean isThemeOverlayActiveViaAdb(Context ctx) {
+        String cmd = "if [ -s /data/system/theme/com.android.settings ] "
+            + "|| [ -s /data/system/theme/com.android.systemui ] "
+            + "|| [ -s /data/system/theme/framework-res ]; then echo ACTIVE; else echo LOST; fi";
+        try {
+            ExecResult r = execPrivileged(ctx, cmd);
+            if (r.exitCode == 0 && r.stdout != null) {
+                if (r.stdout.contains("ACTIVE")) {
+                    return Boolean.TRUE;
+                }
+                if (r.stdout.contains("LOST")) {
+                    return Boolean.FALSE;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    public static boolean grantBackgroundGuardExemptions(Context ctx) {
+        String pkg = ctx.getPackageName();
+        String cmd = "dumpsys deviceidle whitelist +" + pkg + " 2>/dev/null || true; "
+            + "cmd appops set " + pkg + " RUN_IN_BACKGROUND allow 2>/dev/null || true; "
+            + "cmd appops set " + pkg + " RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true; "
+            + "cmd appops set " + pkg + " WAKE_LOCK allow 2>/dev/null || true; "
+            + "cmd appops set " + pkg + " 10008 allow 2>/dev/null || true; "
+            + "cmd appops set " + pkg + " 10021 allow 2>/dev/null || true; "
+            + "echo GUARD_EXEMPT_OK";
+        try {
+            ExecResult r = execPrivileged(ctx, cmd);
+            return r.exitCode == 0 && r.stdout != null && r.stdout.contains("GUARD_EXEMPT_OK");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isIgnoringBatteryOptimizations(Context ctx) {
+        try {
+            PowerManager pm = ctx.getSystemService(PowerManager.class);
+            return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean openAppSettings(Context ctx) {
+        Intent appDetails = new Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:" + ctx.getPackageName())
+        );
+        appDetails.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (ctx.getPackageManager().resolveActivity(appDetails, 0) != null) {
+            ctx.startActivity(appDetails);
+            return true;
+        }
+        return false;
     }
 
     public static final class DeviceThemeProfile {

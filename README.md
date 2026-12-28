@@ -18,6 +18,7 @@ Bộ công cụ trích xuất, Việt hoá toàn diện giao diện gốc **Hype
   - Tích hợp sẵn gói giao diện `.mtz`, kiểm tra toàn vẹn SHA-256 trước khi nạp.
   - **Tự động nạp & áp dụng 1 chạm** thẳng vào ứng dụng **Chủ đề** (khắc phục lỗi *"Unfortunately, our server is down"* bằng đường dẫn nội bộ hợp lệ).
   - Tự động đổi ngôn ngữ hệ thống mặc định sang **Tiếng Việt (`vi-VN`)** bằng `settings put system system_locales vi-VN` + `cmd locale set-device-locale vi-VN`.
+  - **Tự động giữ & Việt hoá lại khi chạy ngầm (an toàn ngân hàng):** dịch vụ nền gọn nhẹ kết hợp `JobScheduler` định kỳ (không dùng Trợ năng) theo dõi trạng thái giao diện và ngôn ngữ `vi-VN`; khi HyperOS tự đặt lại chủ đề về mặc định sẽ tự động áp dụng lại giao diện Tiếng Việt (tự nạp lại dữ liệu nếu thiếu khi đang bật Gỡ lỗi, hoặc hiện thông báo 1 chạm áp dụng ngay khi đã tắt Gỡ lỗi) và tự tắt khi bạn khôi phục cấu hình gốc.
   - **Khôi phục cấu hình gốc 1 chạm:** gỡ sạch toàn bộ tệp Việt hoá đã nạp (không ảnh hưởng chủ đề gốc hay chủ đề khác), tự động áp dụng lại chủ đề **Mặc định** của Xiaomi và khôi phục ngôn ngữ ban đầu.
   - **Tự động kiểm tra & cập nhật trực tiếp trong app:** kiểm tra bản mới từ GitHub Releases (`PhamTriHien/HyperOS-VietHoa`) ngay khi mở app, hiện hộp thoại thông báo bản mới, xác minh bắt buộc theo `SHA256SUMS.txt` trong bộ nhớ đệm riêng của app và cài trực tiếp qua `PackageInstaller.Session` mà không tải ra thư mục `Download/` hay mở trình duyệt ngoài.
 

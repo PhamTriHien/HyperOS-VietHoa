@@ -10,10 +10,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
-import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -35,6 +33,7 @@ import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
@@ -49,13 +48,12 @@ import java.util.concurrent.Executors;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
-    private static final String ASSET_MTZ_NAME = "HyperOS_Stock_Full_VH.mtz";
-    private static final String APP_PREFS = "hypervh_app_prefs";
-    private static final String KEY_ASSET_VERSION_CODE = "mtz_asset_version_code";
-    private static final String KEY_LAST_THEME_ID = "last_installed_theme_id";
-    private static final String KEY_ORIGINAL_LOCALE = "original_device_locale";
+    private static final String ASSET_MTZ_NAME = VietHoaGuard.ASSET_MTZ_NAME;
+    private static final String APP_PREFS = VietHoaGuard.APP_PREFS;
+    private static final String KEY_ORIGINAL_LOCALE = VietHoaGuard.KEY_ORIGINAL_LOCALE;
     private static final int REQ_STORAGE_LEGACY = 2001;
     private static final int REQ_POST_NOTIFICATIONS = 2002;
+    private static final int REQ_GUARD_NOTIFICATIONS = 2003;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
@@ -75,6 +73,9 @@ public final class MainActivity extends Activity {
     private String promptedUpdateTag = "";
     private boolean waitingInstallPermission = false;
     private boolean receiverRegistered = false;
+    private boolean guardReceiverRegistered = false;
+    private boolean updatingGuardSwitch = false;
+    private VietHoaGuard.LiveStatus latestGuardStatus;
 
     private ScrollView rootScrollView;
     private LinearLayout updateCard;
@@ -87,6 +88,10 @@ public final class MainActivity extends Activity {
     private TextView themeMetaView;
     private TextView statusPillView;
     private TextView statusHintView;
+    private TextView guardStatusPillView;
+    private TextView guardHintView;
+    private Button guardActionBtn;
+    private Switch autoKeepSwitch;
     private TextView resultView;
     private ProgressBar progressBar;
     private Button connActionBtn;
@@ -120,31 +125,41 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private final BroadcastReceiver guardStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshGuardCardAsync();
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         initPalette();
 
-        File extBase = getExternalFilesDir(null);
-        File baseDir = extBase != null ? extBase : getFilesDir();
-        bundledMtzFile = new File(baseDir, ASSET_MTZ_NAME);
-        stagingDir = new File(baseDir, "staging");
-        lastInstalledThemeId = getSharedPreferences(APP_PREFS, MODE_PRIVATE)
-            .getString(KEY_LAST_THEME_ID, "");
+        bundledMtzFile = VietHoaGuard.getBundledMtzFile(this);
+        stagingDir = VietHoaGuard.getStagingDir(this);
+        lastInstalledThemeId = VietHoaGuard.getLastInstalledThemeId(this);
 
         setContentView(buildContentView());
 
         IntentFilter installFilter = new IntentFilter(AppUpdater.ACTION_INSTALL_RESULT);
+        IntentFilter guardFilter = new IntentFilter(VietHoaGuard.ACTION_STATE_CHANGED);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(installResultReceiver, installFilter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(guardStateReceiver, guardFilter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiverLegacy(installResultReceiver, installFilter);
+            registerReceiverLegacy(guardStateReceiver, guardFilter);
         }
         receiverRegistered = true;
+        guardReceiverRegistered = true;
 
         LocalAdbManager.getInstance().start(this, localAdbListener);
+        VietHoaGuard.syncRuntime(this);
 
         refreshConnectionStatus();
+        refreshGuardCardAsync();
         prepareBundledAsset();
         updateExecutor.execute(() -> AppUpdater.cleanUpdateCache(MainActivity.this));
         mainHandler.postDelayed(() -> runUpdateCheck(false), 500);
@@ -158,7 +173,9 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         LocalAdbManager.getInstance().probeAsync(this);
+        VietHoaGuard.syncRuntime(this);
         refreshConnectionStatus();
+        refreshGuardCardAsync();
         if (waitingInstallPermission
             && !updating
             && verifiedUpdate != null
@@ -190,7 +207,14 @@ public final class MainActivity extends Activity {
             } catch (IllegalArgumentException ignored) {
             }
         }
-        LocalAdbManager.getInstance().stop();
+        if (guardReceiverRegistered) {
+            guardReceiverRegistered = false;
+            try {
+                unregisterReceiver(guardStateReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        LocalAdbManager.getInstance().stop(localAdbListener);
         executor.shutdownNow();
         updateExecutor.shutdownNow();
         super.onDestroy();
@@ -374,6 +398,72 @@ public final class MainActivity extends Activity {
         connCard.addView(statusHintView, shLp);
 
         root.addView(connCard, cardParams());
+
+        // Card 3: Background Vietnamese localization guard
+        LinearLayout guardCard = createCard();
+        guardCard.addView(sectionLabel("Tự động giữ Việt hoá"));
+
+        LinearLayout guardStatusRow = new LinearLayout(this);
+        guardStatusRow.setOrientation(LinearLayout.HORIZONTAL);
+        guardStatusRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams gsrLp = matchWrap();
+        gsrLp.topMargin = dp(8);
+        guardCard.addView(guardStatusRow, gsrLp);
+
+        guardStatusPillView = new TextView(this);
+        guardStatusPillView.setText("Đang kiểm tra trạng thái...");
+        guardStatusPillView.setTextColor(colorMuted);
+        guardStatusPillView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        guardStatusPillView.setTypeface(Typeface.DEFAULT_BOLD);
+        guardStatusPillView.setPadding(dp(12), dp(6), dp(12), dp(6));
+        guardStatusPillView.setBackground(roundedBox(colorBg, colorBorder, 1, 10));
+        guardStatusRow.addView(guardStatusPillView);
+
+        View guardSpacer = new View(this);
+        guardStatusRow.addView(guardSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        guardActionBtn = createOutlineButton("Áp dụng lại");
+        guardActionBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+        guardActionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        guardActionBtn.setVisibility(View.GONE);
+        guardActionBtn.setOnClickListener(v -> onGuardActionClicked());
+        guardStatusRow.addView(guardActionBtn);
+
+        LinearLayout switchRow = new LinearLayout(this);
+        switchRow.setOrientation(LinearLayout.HORIZONTAL);
+        switchRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams swRowLp = matchWrap();
+        swRowLp.topMargin = dp(10);
+        guardCard.addView(switchRow, swRowLp);
+
+        TextView switchLabel = new TextView(this);
+        switchLabel.setText("Chạy ngầm tự động Việt hoá lại");
+        switchLabel.setTextColor(colorText);
+        switchLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        switchLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        switchRow.addView(
+            switchLabel,
+            new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        );
+
+        autoKeepSwitch = new Switch(this);
+        autoKeepSwitch.setChecked(VietHoaGuard.isAutoKeepEnabled(this));
+        autoKeepSwitch.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (!updatingGuardSwitch) {
+                onAutoKeepToggled(isChecked);
+            }
+        });
+        switchRow.addView(autoKeepSwitch);
+
+        guardHintView = new TextView(this);
+        guardHintView.setText("Tự theo dõi và áp dụng lại Tiếng Việt khi hệ thống đặt về mặc định.");
+        guardHintView.setTextColor(colorMuted);
+        guardHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        LinearLayout.LayoutParams ghLp = matchWrap();
+        ghLp.topMargin = dp(6);
+        guardCard.addView(guardHintView, ghLp);
+
+        root.addView(guardCard, cardParams());
 
         // Primary Install Button
         installBtn = new Button(this);
@@ -560,65 +650,10 @@ public final class MainActivity extends Activity {
         return b;
     }
 
-    private long currentVersionCode() {
-        try {
-            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                return pi.getLongVersionCode();
-            }
-            return legacyVersionCode(pi);
-        } catch (Throwable ignored) {
-            return -1L;
-        }
-    }
-
-    @SuppressWarnings("deprecation")
-    private long legacyVersionCode(PackageInfo pi) {
-        return pi.versionCode;
-    }
-
-    private long getBundledAssetLength() {
-        try (AssetFileDescriptor afd = getAssets().openFd(ASSET_MTZ_NAME)) {
-            return afd.getLength();
-        } catch (Throwable ignored) {
-            return -1L;
-        }
-    }
-
     private void prepareBundledAsset() {
         executor.execute(() -> {
             try {
-                File parent = bundledMtzFile.getParentFile();
-                if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                    throw new IllegalStateException("Không tạo được thư mục dữ liệu");
-                }
-                SharedPreferences prefs = getSharedPreferences(APP_PREFS, MODE_PRIVATE);
-                long verCode = currentVersionCode();
-                long storedVer = prefs.getLong(KEY_ASSET_VERSION_CODE, -1L);
-                long assetLen = getBundledAssetLength();
-                boolean canReuse = bundledMtzFile.isFile()
-                    && bundledMtzFile.length() > 0
-                    && storedVer == verCode
-                    && (assetLen < 0 || bundledMtzFile.length() == assetLen);
-
-                if (!canReuse) {
-                    long expectedSize;
-                    try (InputStream assetIn = getAssets().open(ASSET_MTZ_NAME);
-                         OutputStream out = new FileOutputStream(bundledMtzFile)) {
-                        byte[] buf = new byte[65536];
-                        long total = 0;
-                        int n;
-                        while ((n = assetIn.read(buf)) > 0) {
-                            out.write(buf, 0, n);
-                            total += n;
-                        }
-                        expectedSize = total;
-                    }
-                    if (bundledMtzFile.length() != expectedSize) {
-                        throw new IllegalStateException("Dữ liệu gói giao diện không khớp kích thước");
-                    }
-                    prefs.edit().putLong(KEY_ASSET_VERSION_CODE, verCode).apply();
-                }
+                bundledMtzFile = VietHoaGuard.ensureBundledMtzExtracted(MainActivity.this);
 
                 String json = NativeThemeEngine.nativeInspectMtz(bundledMtzFile.getAbsolutePath());
                 JSONObject obj = new JSONObject(json);
@@ -940,6 +975,209 @@ public final class MainActivity extends Activity {
                 break;
         }
         updateInstallButtonState();
+        refreshGuardCardAsync();
+    }
+
+    private void refreshGuardCardAsync() {
+        executor.execute(() -> {
+            boolean adbReady = ThemeBridge.isReadyStatus(ThemeBridge.getStatus());
+            VietHoaGuard.LiveStatus st = VietHoaGuard.inspectLiveState(MainActivity.this, adbReady);
+            boolean batteryUnrestricted = ThemeBridge.isIgnoringBatteryOptimizations(MainActivity.this);
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    renderGuardCard(st, batteryUnrestricted);
+                }
+            });
+        });
+    }
+
+    private void renderGuardCard(VietHoaGuard.LiveStatus st, boolean batteryUnrestricted) {
+        latestGuardStatus = st;
+        updatingGuardSwitch = true;
+        autoKeepSwitch.setChecked(st.autoKeepEnabled);
+        updatingGuardSwitch = false;
+
+        if (!st.hasInstalledTheme()) {
+            guardStatusPillView.setText("Chưa kích hoạt");
+            guardStatusPillView.setTextColor(colorMuted);
+            guardStatusPillView.setBackground(roundedBox(colorBg, colorBorder, 1, 10));
+            guardActionBtn.setVisibility(View.GONE);
+            guardHintView.setText(
+                "Sau khi cài đặt & áp dụng Việt hoá, tính năng chạy ngầm sẽ tự bật để giữ hiệu lực Tiếng Việt."
+            );
+            return;
+        }
+
+        if (st.needsThemeRestore()) {
+            guardStatusPillView.setText("Việt hoá bị mất hiệu lực");
+            guardStatusPillView.setTextColor(colorErrText);
+            guardStatusPillView.setBackground(roundedBox(colorErrBg, 0, 0, 10));
+            styleActionButtonAccent(guardActionBtn, "Áp dụng lại");
+            guardActionBtn.setEnabled(!busy);
+            guardActionBtn.setVisibility(View.VISIBLE);
+            guardHintView.setText(
+                st.autoKeepEnabled
+                    ? "Hệ thống vừa đặt lại giao diện. Nhấn Áp dụng lại ngay hoặc chờ tự động khôi phục."
+                    : "Hệ thống vừa đặt lại giao diện. Nhấn Áp dụng lại để khôi phục ngay."
+            );
+            return;
+        }
+
+        if (st.needsLocaleRestore()) {
+            guardStatusPillView.setText("Ngôn ngữ đã đổi khỏi Tiếng Việt");
+            guardStatusPillView.setTextColor(colorWarnText);
+            guardStatusPillView.setBackground(roundedBox(colorWarnBg, 0, 0, 10));
+            styleActionButtonAccent(guardActionBtn, "Đặt vi-VN");
+            guardActionBtn.setEnabled(!busy);
+            guardActionBtn.setVisibility(View.VISIBLE);
+            guardHintView.setText(
+                "Ngôn ngữ hiện tại là " + ThemeBridge.formatLocaleLabel(st.currentLocaleTag) + "."
+            );
+            return;
+        }
+
+        if (st.overlayState == VietHoaGuard.OverlayState.ACTIVE) {
+            guardStatusPillView.setText("Việt hoá đang hoạt động");
+            guardStatusPillView.setTextColor(colorOkText);
+            guardStatusPillView.setBackground(roundedBox(colorOkBg, 0, 0, 10));
+        } else {
+            guardStatusPillView.setText(st.autoKeepEnabled ? "Đang theo dõi chạy ngầm" : "Đã tắt chạy ngầm");
+            guardStatusPillView.setTextColor(st.autoKeepEnabled ? colorOkText : colorMuted);
+            guardStatusPillView.setBackground(
+                roundedBox(st.autoKeepEnabled ? colorOkBg : colorBg, st.autoKeepEnabled ? 0 : colorBorder, st.autoKeepEnabled ? 0 : 1, 10)
+            );
+        }
+
+        if (st.autoKeepEnabled && !batteryUnrestricted) {
+            guardActionBtn.setText("Cài đặt pin");
+            guardActionBtn.setTextColor(colorText);
+            guardActionBtn.setBackground(roundedBox(colorCard, colorBorder, 1, 10));
+            guardActionBtn.setEnabled(!busy);
+            guardActionBtn.setVisibility(View.VISIBLE);
+            guardHintView.setText(
+                "Nên bật Tự khởi chạy và Không hạn chế pin để tự động khôi phục ổn định khi chạy ngầm."
+            );
+        } else {
+            guardActionBtn.setVisibility(View.GONE);
+            if (!st.autoKeepEnabled) {
+                guardHintView.setText("Bật để ứng dụng chạy ngầm tự động áp dụng lại khi mất hiệu lực Tiếng Việt.");
+            } else if (st.lastAutoRestoreMs > 0L) {
+                guardHintView.setText(
+                    "Đã tự động khôi phục gần nhất lúc " + VietHoaGuard.formatClockTime(st.lastAutoRestoreMs) + "."
+                );
+            } else {
+                guardHintView.setText("Đang chạy ngầm theo dõi và tự động áp dụng lại nếu HyperOS đặt về mặc định.");
+            }
+        }
+    }
+
+    private void onAutoKeepToggled(boolean enabled) {
+        if (enabled && !ThemeBridge.isSafeThemeId(VietHoaGuard.getLastInstalledThemeId(this))) {
+            updatingGuardSwitch = true;
+            autoKeepSwitch.setChecked(false);
+            updatingGuardSwitch = false;
+            showMessage("Hãy nhấn Cài đặt & Áp dụng Việt hoá lần đầu trước khi bật chạy ngầm.", true);
+            return;
+        }
+        VietHoaGuard.setAutoKeepEnabled(this, enabled);
+        if (!enabled) {
+            showMessage("Đã tắt chế độ chạy ngầm tự động giữ Việt hoá.", false);
+            refreshGuardCardAsync();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                REQ_GUARD_NOTIFICATIONS
+            );
+        }
+        executor.execute(() -> {
+            boolean granted = false;
+            if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
+                granted = ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
+            }
+            VietHoaGuard.RestoreOutcome outcome =
+                VietHoaGuard.restoreIfNeeded(MainActivity.this, "guard_enabled", true);
+            final boolean exemptOk = granted;
+            runOnUiThread(() -> {
+                refreshGuardCardAsync();
+                if (outcome == VietHoaGuard.RestoreOutcome.RESTORED) {
+                    showMessage("Đã bật chạy ngầm và tự động khôi phục lại Tiếng Việt.", false);
+                } else if (exemptOk) {
+                    showMessage("Đã bật chạy ngầm tự động giữ Việt hoá và cấp quyền nền.", false);
+                } else {
+                    showMessage("Đã bật chạy ngầm tự động giữ Việt hoá.", false);
+                }
+            });
+        });
+    }
+
+    private void onGuardActionClicked() {
+        if (busy || latestGuardStatus == null) {
+            return;
+        }
+        if (latestGuardStatus.needsThemeRestore()) {
+            triggerImmediateThemeRestore();
+            return;
+        }
+        if (latestGuardStatus.needsLocaleRestore()) {
+            onSetLocaleClicked();
+            return;
+        }
+        if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
+            setBusy(true);
+            executor.execute(() -> {
+                boolean ok = ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
+                runOnUiThread(() -> {
+                    setBusy(false);
+                    refreshGuardCardAsync();
+                    if (ok) {
+                        showMessage("Đã cấp quyền chạy ngầm và không hạn chế pin tự động.", false);
+                    } else {
+                        ThemeBridge.openAppSettings(MainActivity.this);
+                    }
+                });
+            });
+        } else {
+            ThemeBridge.openAppSettings(this);
+        }
+    }
+
+    private void triggerImmediateThemeRestore() {
+        String themeId = VietHoaGuard.resolveTargetThemeId(this);
+        if (!ThemeBridge.isSafeThemeId(themeId)) {
+            onInstallClicked();
+            return;
+        }
+        if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
+            setBusy(true);
+            showMessage("Đang khôi phục giao diện Tiếng Việt...", false);
+            executor.execute(() -> {
+                VietHoaGuard.RestoreOutcome outcome =
+                    VietHoaGuard.restoreIfNeeded(MainActivity.this, "manual_card_restore", true);
+                runOnUiThread(() -> {
+                    setBusy(false);
+                    refreshGuardCardAsync();
+                    if (outcome == VietHoaGuard.RestoreOutcome.RESTORED
+                        || outcome == VietHoaGuard.RestoreOutcome.ALREADY_ACTIVE) {
+                        showMessage("Đã khôi phục lại giao diện Tiếng Việt thành công.", false);
+                    } else {
+                        VietHoaGuard.recordApplyTriggered(MainActivity.this);
+                        ThemeBridge.autoApplyTheme(MainActivity.this, themeId);
+                    }
+                });
+            });
+            return;
+        }
+        VietHoaGuard.recordApplyTriggered(this);
+        boolean launched = ThemeBridge.autoApplyTheme(this, themeId);
+        if (launched) {
+            showMessage("Đang tự động áp dụng lại giao diện Tiếng Việt...", false);
+        } else {
+            showMessage("Không mở được ứng dụng Chủ đề để áp dụng lại.", true);
+        }
     }
 
     private void styleActionButtonAccent(Button btn, String label) {
@@ -956,6 +1194,12 @@ public final class MainActivity extends Activity {
         localeBtn.setEnabled(!busy);
         resetBtn.setEnabled(!busy);
         resetBtn.setAlpha(busy ? 0.55f : 1f);
+        if (guardActionBtn != null) {
+            guardActionBtn.setEnabled(!busy);
+        }
+        if (autoKeepSwitch != null) {
+            autoKeepSwitch.setEnabled(!busy);
+        }
     }
 
     private void setBusy(boolean value) {
@@ -1070,14 +1314,13 @@ public final class MainActivity extends Activity {
                     ? "\nĐã đặt ngôn ngữ hệ thống mặc định sang Tiếng Việt (vi-VN)."
                     : "\nLưu ý: chưa đổi được ngôn ngữ mặc định tự động.";
 
-                getSharedPreferences(APP_PREFS, MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_LAST_THEME_ID, themeId)
-                    .apply();
+                ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
+                VietHoaGuard.onThemeInstalled(MainActivity.this, themeId);
 
                 runOnUiThread(() -> {
                     lastInstalledThemeId = themeId;
                     setBusy(false);
+                    refreshGuardCardAsync();
                     boolean autoStarted = false;
                     try {
                         autoStarted = ThemeBridge.autoApplyTheme(MainActivity.this, themeId);
@@ -1087,13 +1330,13 @@ public final class MainActivity extends Activity {
                     if (autoStarted) {
                         okMsg = String.format(
                             Locale.US,
-                            "Đã nạp \"%s\" (%d thành phần).%s\nĐang tự động áp dụng giao diện Việt hoá...",
+                            "Đã nạp \"%s\" (%d thành phần).%s\nĐã bật tự động giữ Việt hoá chạy ngầm.\nĐang tự động áp dụng giao diện Việt hoá...",
                             title, modules, locNote
                         );
                     } else {
                         okMsg = String.format(
                             Locale.US,
-                            "Đã nạp thành công \"%s\" (%d thành phần).%s\nNhấn Mở Chủ đề để áp dụng.",
+                            "Đã nạp thành công \"%s\" (%d thành phần).%s\nĐã bật tự động giữ Việt hoá chạy ngầm.\nNhấn Mở Chủ đề để áp dụng.",
                             title, modules, locNote
                         );
                     }
@@ -1139,6 +1382,9 @@ public final class MainActivity extends Activity {
             } else {
                 showMessage("Vui lòng cấp quyền thông báo để nhập mã ghép nối 6 số.", true);
             }
+        } else if (requestCode == REQ_GUARD_NOTIFICATIONS) {
+            VietHoaGuard.syncRuntime(this);
+            refreshGuardCardAsync();
         }
     }
 
@@ -1230,6 +1476,7 @@ public final class MainActivity extends Activity {
                     : "Chưa đổi được ngôn ngữ: " + (res.stderr + " " + res.stdout).trim();
                 runOnUiThread(() -> {
                     setBusy(false);
+                    refreshGuardCardAsync();
                     showMessage(msg, !ok);
                 });
             } catch (Throwable t) {
@@ -1417,17 +1664,19 @@ public final class MainActivity extends Activity {
                 }
 
                 deleteRecursively(stagingDir);
-                SharedPreferences.Editor ed = getSharedPreferences(APP_PREFS, MODE_PRIVATE).edit();
-                ed.remove(KEY_LAST_THEME_ID);
+                VietHoaGuard.onStockReset(MainActivity.this);
                 if (localeChangedOk) {
-                    ed.remove(KEY_ORIGINAL_LOCALE);
+                    getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+                        .edit()
+                        .remove(KEY_ORIGINAL_LOCALE)
+                        .apply();
                 }
-                ed.apply();
 
                 final String finalLocaleNote = localeNote;
                 runOnUiThread(() -> {
                     lastInstalledThemeId = "";
                     setBusy(false);
+                    refreshGuardCardAsync();
                     boolean appliedDefault = false;
                     try {
                         appliedDefault = ThemeBridge.applyDefaultTheme(MainActivity.this);
