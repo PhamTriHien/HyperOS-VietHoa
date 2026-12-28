@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use sha1::{Digest as _, Sha1};
@@ -10,6 +12,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const ZIP_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+const ZIP_EOCD_MAGIC: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const THEME_PLATFORM: u32 = 17;
 const DEFAULT_ADAPTER_VERSION: &str = "4.0";
 const DEFAULT_FONT_WEIGHT: &str = "250,300,350,405,440,500,580,640,730,800";
@@ -315,10 +318,44 @@ fn build_font_mrc(ttf_bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn is_valid_zip_bytes(data: &[u8]) -> bool {
-    data.len() >= 4 && data[..4] == ZIP_MAGIC && ZipArchive::new(Cursor::new(data)).is_ok()
+    if data.len() < 22 || data[..4] != ZIP_MAGIC {
+        return false;
+    }
+    let search_start = data.len().saturating_sub(65_557);
+    data[search_start..]
+        .windows(4)
+        .rev()
+        .any(|w| w == ZIP_EOCD_MAGIC)
 }
 
+#[derive(Clone)]
+struct CachedMtzSummary {
+    path: PathBuf,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+    summary: MtzSummary,
+}
+
+static MTZ_SUMMARY_CACHE: OnceLock<Mutex<Option<CachedMtzSummary>>> = OnceLock::new();
+
 pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
+    let meta = fs::metadata(mtz_path).map_err(|e| format!("Không mở được gói theme: {e}"))?;
+    let meta_size = meta.len();
+    let meta_mtime = meta.modified().ok();
+    let cache = MTZ_SUMMARY_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.as_ref()
+            && entry.path == mtz_path
+            && entry.size_bytes == meta_size
+            && entry.modified == meta_mtime
+        {
+            return Ok(entry.summary.clone());
+        }
+    }
+
     let (size_bytes, sha1, sha256) = file_hashes(mtz_path)?;
     let file = File::open(mtz_path).map_err(|e| format!("Không mở được gói theme: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Gói theme không hợp lệ: {e}"))?;
@@ -350,7 +387,7 @@ pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
 
     let theme_id = deterministic_uuid(&format!("theme:{sha1}"));
 
-    Ok(MtzSummary {
+    let summary = MtzSummary {
         theme_id,
         title,
         version,
@@ -363,7 +400,18 @@ pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
         module_count,
         has_font,
         preview_count,
-    })
+    };
+
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(CachedMtzSummary {
+        path: mtz_path.to_path_buf(),
+        size_bytes: meta_size,
+        modified: meta_mtime,
+        summary: summary.clone(),
+    });
+    Ok(summary)
 }
 
 fn write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -449,8 +497,23 @@ pub fn prepare_theme_data(
     target_platform: u32,
     target_adapter: &str,
 ) -> Result<PreparedTheme, String> {
+    prepare_theme_data_verified(mtz_path, staging_root, target_platform, target_adapter, None)
+}
+
+pub fn prepare_theme_data_verified(
+    mtz_path: &Path,
+    staging_root: &Path,
+    target_platform: u32,
+    target_adapter: &str,
+    expected_sha256: Option<&str>,
+) -> Result<PreparedTheme, String> {
     let (platform, adapter_version) = resolve_device_profile(target_platform, target_adapter);
     let (mtz_size, mtz_sha1, mtz_sha256) = file_hashes(mtz_path)?;
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+        && !mtz_sha256.eq_ignore_ascii_case(expected)
+    {
+        return Err("Gói giao diện bị lỗi toàn vẹn.".to_owned());
+    }
     let theme_id = deterministic_uuid(&format!("theme:{mtz_sha1}"));
 
     let data_dir = staging_root.join("data");
@@ -553,7 +616,7 @@ pub fn prepare_theme_data(
                 font_zip.len() as u64,
                 Some(font_weight.clone()),
             );
-            let mrm_json = serde_json::to_vec_pretty(&mrm)
+            let mrm_json = serde_json::to_vec(&mrm)
                 .map_err(|e| format!("Lỗi tạo metadata font: {e}"))?;
             write_bytes(
                 &data_dir.join("meta").join("fonts").join(format!("{font_id}.mrm")),
@@ -593,7 +656,7 @@ pub fn prepare_theme_data(
                 bytes.len() as u64,
                 None,
             );
-            let mrm_json = serde_json::to_vec_pretty(&mrm)
+            let mrm_json = serde_json::to_vec(&mrm)
                 .map_err(|e| format!("Lỗi tạo metadata module {code}: {e}"))?;
             write_bytes(
                 &data_dir.join("meta").join(code).join(format!("{sub_id}.mrm")),
@@ -682,7 +745,7 @@ pub fn prepare_theme_data(
     };
 
     let theme_mrm_json =
-        serde_json::to_vec_pretty(&theme_mrm).map_err(|e| format!("Lỗi tạo metadata theme: {e}"))?;
+        serde_json::to_vec(&theme_mrm).map_err(|e| format!("Lỗi tạo metadata theme: {e}"))?;
     write_bytes(
         &data_dir.join("meta").join("theme").join(format!("{theme_id}.mrm")),
         &theme_mrm_json,
@@ -728,6 +791,14 @@ fn push_unique_lower(list: &mut Vec<String>, candidate: &str) {
 }
 
 pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> String {
+    build_install_script_with_extras(staging_data_dir, staging_mtz_path, "")
+}
+
+pub fn build_install_script_with_extras(
+    staging_data_dir: &str,
+    staging_mtz_path: &str,
+    extra_setup_sh: &str,
+) -> String {
     let src_data = sh_quote(staging_data_dir);
     let src_mtz = sh_quote(staging_mtz_path);
     let mut rm_targets = String::new();
@@ -738,6 +809,11 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
             " \"$DEST/meta/theme/{id}.mrm\" \"$DEST/content/theme/{id}.mrc\" \"$DEST/preview/theme/{id}\""
         );
     }
+    let extra_block = if extra_setup_sh.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", extra_setup_sh.trim_end())
+    };
     format!(
         "set -e\n\
          BASE='/sdcard/Android/data/com.android.thememanager/files'\n\
@@ -755,6 +831,7 @@ pub fn build_install_script(staging_data_dir: &str, staging_mtz_path: &str) -> S
          am force-stop com.android.thememanager 2>/dev/null || true\n\
          {LEGACY_ACCESSIBILITY_CLEANUP_SH}\
          {WALLPAPER_TYPE_HEAL_SH}\
+         {extra_block}\
          if [ -d \"$DEST/meta/theme\" ] && [ -s \"$SNAP\" ]; then\n\
            echo 'INSTALL_OK'\n\
          else\n\
@@ -993,8 +1070,27 @@ mod tests {
         assert!(verify_sha256(&mtz_path, &summary.sha256).expect("verify ok"));
         assert!(!verify_sha256(&mtz_path, "0000").expect("verify bad"));
 
+        let cached_summary = inspect_mtz(&mtz_path).expect("inspect cached");
+        assert_eq!(cached_summary.sha256, summary.sha256);
+
+        let bad_prep = prepare_theme_data_verified(
+            &mtz_path,
+            &base.join("staging_bad"),
+            0,
+            "",
+            Some("0000"),
+        );
+        assert!(bad_prep.is_err());
+
         let staging = base.join("staging");
-        let prepared = prepare_theme_data(&mtz_path, &staging, 0, "").expect("prepare default");
+        let prepared = prepare_theme_data_verified(
+            &mtz_path,
+            &staging,
+            0,
+            "",
+            Some(&summary.sha256),
+        )
+        .expect("prepare verified");
         assert_eq!(summary.theme_id, prepared.theme_id);
         assert_eq!(prepared.module_count, 2);
         assert!(prepared.files_written >= 8);

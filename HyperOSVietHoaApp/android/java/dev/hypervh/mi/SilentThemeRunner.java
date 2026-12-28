@@ -12,6 +12,9 @@ import android.view.Surface;
 import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 public final class SilentThemeRunner {
@@ -59,8 +62,22 @@ public final class SilentThemeRunner {
     };
 
     private static final long APPLY_TIMEOUT_MS = 18_000L;
-    private static final long POLL_STEP_MS = 300L;
-    private static final long SETTLE_MS = 2_000L;
+    private static final long POLL_STEP_MS = 100L;
+    private static final long SETTLE_MS = 800L;
+    private static final long CMD_TIMEOUT_MS = 2_500L;
+    private static final int VD_WIDTH = 360;
+    private static final int VD_HEIGHT = 640;
+    private static final int VD_DPI = 160;
+
+    private static final class OffscreenDisplay {
+        final VirtualDisplay display;
+        final boolean destroysOnRemoval;
+
+        OffscreenDisplay(VirtualDisplay display, boolean destroysOnRemoval) {
+            this.display = display;
+            this.destroysOnRemoval = destroysOnRemoval;
+        }
+    }
 
     private SilentThemeRunner() {}
 
@@ -69,6 +86,7 @@ public final class SilentThemeRunner {
         VirtualDisplay virtualDisplay = null;
         ImageReader imageReader = null;
         int displayId = -1;
+        boolean destroysOnRemoval = false;
         try {
             if (args == null || args.length < 2) {
                 System.out.println("SILENT_APPLY_FAIL:missing_args");
@@ -101,30 +119,50 @@ public final class SilentThemeRunner {
                 return;
             }
 
-            imageReader = ImageReader.newInstance(720, 1280, PixelFormat.RGBA_8888, 2);
+            imageReader = ImageReader.newInstance(VD_WIDTH, VD_HEIGHT, PixelFormat.RGBA_8888, 1);
             Surface surface = imageReader.getSurface();
-            virtualDisplay = createOffscreenDisplay(dm, surface);
-            if (virtualDisplay == null || virtualDisplay.getDisplay() == null) {
+            OffscreenDisplay offscreen = createOffscreenDisplay(dm, surface);
+            if (offscreen == null || offscreen.display == null || offscreen.display.getDisplay() == null) {
                 System.out.println("SILENT_APPLY_FAIL:create_display_failed");
                 return;
             }
+            virtualDisplay = offscreen.display;
+            destroysOnRemoval = offscreen.destroysOnRemoval;
 
             displayId = virtualDisplay.getDisplay().getDisplayId();
             long[] beforeMtimes = snapshotCriticalMtimes();
 
-            String targetFlag = activity.isEmpty()
-                ? "-p '" + THEME_MANAGER_PKG + "'"
-                : "-n '" + THEME_MANAGER_PKG + "/" + activity + "'";
-            String startCmd = "am start --display " + displayId
-                + " -a android.intent.action.VIEW"
-                + " -c android.intent.category.DEFAULT"
-                + " -d 'ViewLocalResource://view.local.resource#" + themeId + "'"
-                + " " + targetFlag
-                + " -f 0x18008000"
-                + " --es REQUEST_RESOURCE_CODE theme"
-                + " --ei REQUEST_SOURCE_TYPE 1"
-                + " --ez REQUEST_APPLY_EVENT true";
-            String amOut = runShell(startCmd);
+            List<String> amArgs = new ArrayList<>();
+            amArgs.add("am");
+            amArgs.add("start");
+            amArgs.add("--display");
+            amArgs.add(Integer.toString(displayId));
+            amArgs.add("-a");
+            amArgs.add("android.intent.action.VIEW");
+            amArgs.add("-c");
+            amArgs.add("android.intent.category.DEFAULT");
+            amArgs.add("-d");
+            amArgs.add("ViewLocalResource://view.local.resource#" + themeId);
+            if (activity.isEmpty()) {
+                amArgs.add("-p");
+                amArgs.add(THEME_MANAGER_PKG);
+            } else {
+                amArgs.add("-n");
+                amArgs.add(THEME_MANAGER_PKG + "/" + activity);
+            }
+            amArgs.add("-f");
+            amArgs.add("0x18008000");
+            amArgs.add("--es");
+            amArgs.add("REQUEST_RESOURCE_CODE");
+            amArgs.add("theme");
+            amArgs.add("--ei");
+            amArgs.add("REQUEST_SOURCE_TYPE");
+            amArgs.add("1");
+            amArgs.add("--ez");
+            amArgs.add("REQUEST_APPLY_EVENT");
+            amArgs.add("true");
+
+            String amOut = runCommand(amArgs, 6_000L);
             if (amOut.contains("Error:") || amOut.contains("Exception")) {
                 System.out.println("SILENT_APPLY_FAIL:am_start_error");
                 return;
@@ -145,10 +183,10 @@ public final class SilentThemeRunner {
         } catch (Throwable t) {
             System.out.println("SILENT_APPLY_FAIL:" + t.getClass().getSimpleName());
         } finally {
-            if (displayId > 0) {
+            if (displayId > 0 && !destroysOnRemoval) {
                 try {
-                    runShell("input -d " + displayId + " keyevent 4");
-                    Thread.sleep(250L);
+                    runCommand(List.of("input", "-d", Integer.toString(displayId), "keyevent", "4"), 1_500L);
+                    Thread.sleep(200L);
                 } catch (Throwable ignored) {
                 }
             }
@@ -169,12 +207,13 @@ public final class SilentThemeRunner {
         }
     }
 
-    private static VirtualDisplay createOffscreenDisplay(DisplayManager dm, Surface surface) {
+    private static OffscreenDisplay createOffscreenDisplay(DisplayManager dm, Surface surface) {
         for (int flags : FLAG_CANDIDATES) {
             try {
                 VirtualDisplay vd = createVirtualDisplayCompat(dm, surface, flags);
                 if (vd != null) {
-                    return vd;
+                    boolean destroys = (flags & FLAG_DESTROY_CONTENT_ON_REMOVAL) != 0;
+                    return new OffscreenDisplay(vd, destroys);
                 }
             } catch (Throwable ignored) {
             }
@@ -193,7 +232,7 @@ public final class SilentThemeRunner {
         Surface surface,
         int flags
     ) {
-        return dm.createVirtualDisplay("hypervh_silent", 720, 1280, 320, surface, flags);
+        return dm.createVirtualDisplay("hypervh_silent", VD_WIDTH, VD_HEIGHT, VD_DPI, surface, flags);
     }
 
     private static boolean isSafeThemeId(String id) {
@@ -264,24 +303,33 @@ public final class SilentThemeRunner {
 
     private static void healDeadWallpaperIfNeeded(Context shellCtx) {
         try {
-            String wpDump = runShell("dumpsys wallpaper");
+            String wpDump = runCommand(List.of("dumpsys", "wallpaper"), CMD_TIMEOUT_MS);
             boolean engineDead = wpDump.contains("mEngine=null")
                 && wpDump.contains(IMAGE_WALLPAPER_CLS);
-            String svcDump = runShell("dumpsys activity service " + WALLPAPER_PKG);
-            boolean badDefaultType = hasInvalidDefaultWallpaperType(svcDump);
-            if (!engineDead && !badDefaultType) {
+            if (!engineDead) {
                 return;
             }
 
-            runShell(
-                "wp=$(settings get secure flag_lock_wallpaper_type 2>/dev/null | tr -d '\\r\\n'); "
-                    + "case \"$wp\" in ''|null|image|video|dark|sensor|default) ;; "
-                    + "*) settings put secure flag_lock_wallpaper_type image 2>/dev/null || true ;; esac; "
-                    + "am force-stop " + WALLPAPER_PKG + " 2>/dev/null || true"
-            );
-            Thread.sleep(500L);
+            String curType = runCommand(
+                List.of("settings", "get", "secure", "flag_lock_wallpaper_type"),
+                CMD_TIMEOUT_MS
+            ).trim();
+            if (!curType.isEmpty()
+                && !"null".equals(curType)
+                && !"image".equals(curType)
+                && !"video".equals(curType)
+                && !"dark".equals(curType)
+                && !"sensor".equals(curType)
+                && !"default".equals(curType)) {
+                runCommand(
+                    List.of("settings", "put", "secure", "flag_lock_wallpaper_type", "image"),
+                    CMD_TIMEOUT_MS
+                );
+            }
+            runCommand(List.of("am", "force-stop", WALLPAPER_PKG), CMD_TIMEOUT_MS);
+            Thread.sleep(400L);
 
-            String afterStop = runShell("dumpsys wallpaper");
+            String afterStop = runCommand(List.of("dumpsys", "wallpaper"), CMD_TIMEOUT_MS);
             if (!afterStop.contains("mEngine=null")) {
                 return;
             }
@@ -295,10 +343,10 @@ public final class SilentThemeRunner {
                     ComponentName.class
                 );
                 setComp.invoke(wm, new ComponentName(WALLPAPER_PKG, IMAGE_WALLPAPER_CLS));
-                Thread.sleep(500L);
+                Thread.sleep(400L);
             } catch (Throwable ignored) {
             }
-            String afterRebind = runShell("dumpsys wallpaper");
+            String afterRebind = runCommand(List.of("dumpsys", "wallpaper"), CMD_TIMEOUT_MS);
             if (afterRebind.contains("mEngine=null")) {
                 wm.clear(WallpaperManager.FLAG_SYSTEM | WallpaperManager.FLAG_LOCK);
             }
@@ -306,29 +354,23 @@ public final class SilentThemeRunner {
         }
     }
 
-    private static boolean hasInvalidDefaultWallpaperType(String svcDump) {
-        if (svcDump == null || svcDump.isEmpty()) {
-            return false;
+    private static String runCommand(List<String> cmd, long timeoutMs) throws Exception {
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        final byte[][] holder = new byte[1][];
+        Thread reader = new Thread(() -> {
+            try {
+                holder[0] = p.getInputStream().readAllBytes();
+            } catch (Throwable ignored) {
+                holder[0] = new byte[0];
+            }
+        });
+        reader.setDaemon(true);
+        reader.start();
+        if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+            p.destroyForcibly();
+            return "";
         }
-        String marker = "defaultWallpaperType = ";
-        int idx = svcDump.indexOf(marker);
-        if (idx < 0) {
-            return false;
-        }
-        int start = idx + marker.length();
-        int end = svcDump.indexOf('\n', start);
-        String val = (end >= 0 ? svcDump.substring(start, end) : svcDump.substring(start)).trim();
-        return !val.isEmpty()
-            && !"image".equals(val)
-            && !"video".equals(val)
-            && !"dark".equals(val)
-            && !"sensor".equals(val);
-    }
-
-    private static String runShell(String cmd) throws Exception {
-        Process p = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
-        byte[] bytes = p.getInputStream().readAllBytes();
-        p.waitFor();
-        return new String(bytes, StandardCharsets.UTF_8);
+        reader.join(500L);
+        return holder[0] != null ? new String(holder[0], StandardCharsets.UTF_8) : "";
     }
 }

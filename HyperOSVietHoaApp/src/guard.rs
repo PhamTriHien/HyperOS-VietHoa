@@ -8,14 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::adb_session::{
-    auto_apply_theme_via_adb, detect_current_locale, detect_device_theme_profile,
-    ensure_device_locale, format_locale_label, get_snapshot, grant_background_guard_exemptions,
-    is_ready_state, is_safe_theme_id, is_theme_installed_via_adb,
-    is_theme_overlay_active_via_adb, normalize_primary_locale, probe_session, set_device_locale,
-    silent_apply_theme_via_adb,
+    auto_apply_theme_via_adb, build_guard_exemptions_shell, detect_current_locale,
+    detect_device_theme_profile, ensure_device_locale, format_locale_label, get_snapshot,
+    grant_background_guard_exemptions, is_ready_state, is_safe_theme_id,
+    is_theme_installed_via_adb, is_theme_overlay_active_via_adb, normalize_primary_locale,
+    probe_session, set_device_locale, silent_apply_theme_via_adb,
 };
 use crate::mtz_importer::{
-    build_install_script, build_reset_script, inspect_mtz, prepare_theme_data, verify_sha256,
+    build_install_script, build_install_script_with_extras, build_reset_script, inspect_mtz,
+    prepare_theme_data, prepare_theme_data_verified,
 };
 
 pub const GUARD_STATE_FILE: &str = "guard_state.json";
@@ -998,7 +999,7 @@ pub fn begin_restore(req: &BeginRestoreRequest) -> RestoreStepResult {
 
         if confirmed.needs_locale_restore() {
             if applied_silently {
-                thread::sleep(Duration::from_millis(1_500));
+                thread::sleep(Duration::from_millis(500));
             }
             let _ = ensure_device_locale(key_dir, "vi-VN");
         }
@@ -1093,7 +1094,7 @@ pub fn prepare_immediate_restore(req: &ImmediateRestoreRequest) -> ImmediateRest
     );
     if applied_silently {
         record_apply_triggered(state_dir);
-        thread::sleep(Duration::from_millis(1_500));
+        thread::sleep(Duration::from_millis(500));
     }
     let _ = ensure_device_locale(key_dir, "vi-VN");
     ImmediateRestoreResult {
@@ -1102,19 +1103,33 @@ pub fn prepare_immediate_restore(req: &ImmediateRestoreRequest) -> ImmediateRest
     }
 }
 
-fn capture_original_locale_if_needed(state_dir: &Path, key_dir: &Path) {
+fn parse_locale_from_install_output(stdout: &str) -> String {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("ORIG_LOCALE=") {
+            for part in rest.split('|') {
+                let norm = normalize_primary_locale(part);
+                if !norm.is_empty() {
+                    return norm;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn store_original_locale_if_needed(state_dir: &Path, detected_locale: &str) {
+    if detected_locale.is_empty() || detected_locale.to_ascii_lowercase().starts_with("vi") {
+        return;
+    }
     let existing = get_state_view(state_dir).original_device_locale;
     if !existing.is_empty() {
         return;
     }
-    let current = detect_current_locale(key_dir);
-    if !current.is_empty() && !current.to_ascii_lowercase().starts_with("vi") {
-        update_state(state_dir, |state| {
-            if state.original_device_locale.is_empty() {
-                state.original_device_locale = current;
-            }
-        });
-    }
+    update_state(state_dir, |state| {
+        if state.original_device_locale.is_empty() {
+            state.original_device_locale = detected_locale.to_owned();
+        }
+    });
 }
 
 pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeResult, String> {
@@ -1123,15 +1138,29 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
     let mtz_path = Path::new(&req.bundled_mtz_path);
     let staging_dir = Path::new(&req.staging_dir);
 
-    if !req.expected_sha256.trim().is_empty()
-        && !verify_sha256(mtz_path, req.expected_sha256.trim())?
-    {
-        return Err("Gói giao diện bị lỗi toàn vẹn.".to_owned());
+    let (platform, adapter) = detect_device_theme_profile(key_dir, req.sdk_int);
+    let expected = req.expected_sha256.trim();
+    let prepared = prepare_theme_data_verified(
+        mtz_path,
+        staging_dir,
+        platform,
+        &adapter,
+        if expected.is_empty() { None } else { Some(expected) },
+    )?;
+
+    let mut extra_setup = String::from(
+        "echo \"ORIG_LOCALE=$(settings get system system_locales 2>/dev/null)|$(getprop persist.sys.locale 2>/dev/null)|$(getprop ro.product.locale 2>/dev/null)\"\n",
+    );
+    if let Some(exempt_sh) = build_guard_exemptions_shell(&req.package_name) {
+        extra_setup.push_str(&exempt_sh);
+        extra_setup.push('\n');
     }
 
-    let (platform, adapter) = detect_device_theme_profile(key_dir, req.sdk_int);
-    let prepared = prepare_theme_data(mtz_path, staging_dir, platform, &adapter)?;
-    let script = build_install_script(&prepared.staging_data_dir, &req.bundled_mtz_path);
+    let script = build_install_script_with_extras(
+        &prepared.staging_data_dir,
+        &req.bundled_mtz_path,
+        &extra_setup,
+    );
     let (res, _) = crate::adb_session::exec_session(key_dir, &script)?;
     if res.exit_code != 0 || !res.stdout.contains("INSTALL_OK") {
         let detail = format!("{}\n{}", res.stderr, res.stdout).trim().to_owned();
@@ -1142,8 +1171,14 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
         });
     }
 
-    capture_original_locale_if_needed(state_dir, key_dir);
-    let _ = grant_background_guard_exemptions(key_dir, &req.package_name);
+    let current_locale = parse_locale_from_install_output(&res.stdout);
+    if current_locale.is_empty() {
+        let fallback = detect_current_locale(key_dir);
+        store_original_locale_if_needed(state_dir, &fallback);
+    } else {
+        store_original_locale_if_needed(state_dir, &current_locale);
+    }
+
     let _ = on_theme_installed(state_dir, &prepared.theme_id);
     let applied_silently = silent_apply_theme_via_adb(
         key_dir,
@@ -1152,17 +1187,26 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
         &prepared.theme_id,
         &req.resolved_activity,
     );
+    let already_vi = current_locale.to_ascii_lowercase().starts_with("vi");
     if applied_silently {
         record_apply_triggered(state_dir);
-        thread::sleep(Duration::from_millis(1_500));
+        if !already_vi {
+            thread::sleep(Duration::from_millis(500));
+        }
     }
 
-    let locale_status = match ensure_device_locale(key_dir, "vi-VN") {
-        Ok(loc_res) if loc_res.exit_code == 0 && loc_res.stdout.contains("LOCALE_ALREADY_SET") => {
-            "already_set".to_owned()
+    let locale_status = if already_vi {
+        "already_set".to_owned()
+    } else {
+        match ensure_device_locale(key_dir, "vi-VN") {
+            Ok(loc_res)
+                if loc_res.exit_code == 0 && loc_res.stdout.contains("LOCALE_ALREADY_SET") =>
+            {
+                "already_set".to_owned()
+            }
+            Ok(loc_res) if loc_res.exit_code == 0 => "updated".to_owned(),
+            _ => "failed".to_owned(),
         }
-        Ok(loc_res) if loc_res.exit_code == 0 => "updated".to_owned(),
-        _ => "failed".to_owned(),
     };
 
     Ok(InstallThemeResult {
@@ -1199,7 +1243,7 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
             &req.resolved_activity,
         );
     if applied_silently {
-        thread::sleep(Duration::from_millis(1_500));
+        thread::sleep(Duration::from_millis(500));
     }
 
     let trimmed_locale = req.target_locale.trim();
@@ -1347,6 +1391,14 @@ mod tests {
 
         assert!(contains_vietnamese_diacritic("Âm thanh & rung"));
         assert!(!contains_vietnamese_diacritic("Sound & vibration"));
+        assert_eq!(
+            parse_locale_from_install_output("ORIG_LOCALE=null|vi-VN|zh-CN\nINSTALL_OK\n"),
+            "vi-VN"
+        );
+        assert_eq!(
+            parse_locale_from_install_output("ORIG_LOCALE=zh-CN|zh-CN|zh-CN\nINSTALL_OK\n"),
+            "zh-CN"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

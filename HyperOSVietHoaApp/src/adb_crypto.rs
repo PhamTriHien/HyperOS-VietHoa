@@ -1,6 +1,6 @@
 use std::fs;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -32,6 +32,46 @@ pub struct AdbIdentity {
     pub pkcs8_der: Vec<u8>,
     pub cert_der: Vec<u8>,
     pub adb_pubkey_str: String,
+}
+
+pub struct CachedAdbCrypto {
+    pub identity: AdbIdentity,
+    pub tls_config: Arc<ClientConfig>,
+}
+
+struct CachedCryptoEntry {
+    key_dir: PathBuf,
+    crypto: Arc<CachedAdbCrypto>,
+}
+
+static CRYPTO_CACHE: OnceLock<Mutex<Option<CachedCryptoEntry>>> = OnceLock::new();
+
+pub fn ensure_cached_crypto(key_dir: &Path) -> Result<Arc<CachedAdbCrypto>, String> {
+    let cache = CRYPTO_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.as_ref()
+            && entry.key_dir == key_dir
+        {
+            return Ok(Arc::clone(&entry.crypto));
+        }
+    }
+    let identity = ensure_identity(key_dir)?;
+    let tls_config = build_rustls_client_config(&identity)?;
+    let crypto = Arc::new(CachedAdbCrypto {
+        identity,
+        tls_config,
+    });
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(CachedCryptoEntry {
+        key_dir: key_dir.to_path_buf(),
+        crypto: Arc::clone(&crypto),
+    });
+    Ok(crypto)
 }
 
 #[derive(Debug)]
@@ -290,6 +330,9 @@ mod tests {
             .expect("verify raw sha1 digestinfo sig");
 
         let _ = build_rustls_client_config(&id1).expect("build tls config");
+        let c1 = ensure_cached_crypto(&dir).expect("cache first");
+        let c2 = ensure_cached_crypto(&dir).expect("cache hit");
+        assert!(Arc::ptr_eq(&c1, &c2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

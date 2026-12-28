@@ -359,13 +359,29 @@ pub fn parse_device_theme_profile(raw_prop_line: &str, sdk_int: i32) -> (u32, St
     }
 }
 
+static DEVICE_PROFILE_CACHE: OnceLock<Mutex<Option<(u32, String)>>> = OnceLock::new();
+
 pub fn detect_device_theme_profile(key_dir: &Path, sdk_int: i32) -> (u32, String) {
+    let cache = DEVICE_PROFILE_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(profile) = guard.as_ref() {
+            return profile.clone();
+        }
+    }
     if let Ok((res, _)) = exec_session(
         key_dir,
         "echo \"$(getprop ro.mi.os.version.code)|$(getprop ro.miui.ui.version.code)\"",
     ) && res.exit_code == 0
     {
-        return parse_device_theme_profile(&res.stdout, sdk_int);
+        let parsed = parse_device_theme_profile(&res.stdout, sdk_int);
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(parsed.clone());
+        return parsed;
     }
     parse_device_theme_profile("", sdk_int)
 }
@@ -430,20 +446,26 @@ pub fn ensure_device_locale(key_dir: &Path, locale_tag: &str) -> Result<AdbExecR
     Ok(res)
 }
 
-pub fn grant_background_guard_exemptions(key_dir: &Path, pkg: &str) -> bool {
+pub fn build_guard_exemptions_shell(pkg: &str) -> Option<String> {
     if !is_safe_package_name(pkg) {
-        return false;
+        return None;
     }
     let safe = pkg.trim();
-    let cmd = format!(
+    Some(format!(
         "dumpsys deviceidle whitelist +{safe} 2>/dev/null || true; \
          cmd appops set {safe} RUN_IN_BACKGROUND allow 2>/dev/null || true; \
          cmd appops set {safe} RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true; \
          cmd appops set {safe} WAKE_LOCK allow 2>/dev/null || true; \
          cmd appops set {safe} 10008 allow 2>/dev/null || true; \
-         cmd appops set {safe} 10021 allow 2>/dev/null || true; \
-         echo GUARD_EXEMPT_OK"
-    );
+         cmd appops set {safe} 10021 allow 2>/dev/null || true"
+    ))
+}
+
+pub fn grant_background_guard_exemptions(key_dir: &Path, pkg: &str) -> bool {
+    let Some(base) = build_guard_exemptions_shell(pkg) else {
+        return false;
+    };
+    let cmd = format!("{base}; echo GUARD_EXEMPT_OK");
     matches!(
         exec_session(key_dir, &cmd),
         Ok((res, _)) if res.exit_code == 0 && res.stdout.contains("GUARD_EXEMPT_OK")

@@ -1,13 +1,14 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use serde::Serialize;
 
-use crate::adb_crypto::{build_rustls_client_config, ensure_identity, sign_adb_token};
+use crate::adb_crypto::{ensure_cached_crypto, sign_adb_token};
 
 const A_CNXN: u32 = 0x4e58_4e43;
 const A_OPEN: u32 = 0x4e45_504f;
@@ -178,7 +179,8 @@ fn connect_and_auth(
         error: err,
     };
 
-    let identity = ensure_identity(key_dir).map_err(|e| fail("ERROR", e))?;
+    let crypto = ensure_cached_crypto(key_dir).map_err(|e| fail("ERROR", e))?;
+    let identity = &crypto.identity;
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| fail("ERROR", format!("Địa chỉ ADB không hợp lệ: {e}")))?;
@@ -230,8 +232,7 @@ fn connect_and_auth(
                     AdbTransport::Plain(sock) => sock,
                     AdbTransport::Tls(_) => unreachable!(),
                 };
-                let tls_cfg =
-                    build_rustls_client_config(&identity).map_err(|e| fail("ERROR", e))?;
+                let tls_cfg = Arc::clone(&crypto.tls_config);
                 let server_ip: IpAddr = addr.ip();
                 let conn = ClientConnection::new(tls_cfg, ServerName::IpAddress(server_ip.into()))
                     .map_err(|e| fail("ERROR", format!("Lỗi khởi tạo TLS ADB: {e}")))?;
