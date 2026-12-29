@@ -11,14 +11,18 @@ public final class VietHoaGuardJobService extends JobService {
     @Override
     public boolean onStartJob(JobParameters params) {
         if (!VietHoaGuard.isAutoKeepEnabled(this)) {
-            VietHoaGuard.cancelWatchdogJob(this);
+            VietHoaGuard.stopRuntime(this);
             return false;
         }
+        final String reason = params.getJobId() == VietHoaGuard.WATCHDOG_NOW_JOB_ID
+            ? "alarm_restore_job"
+            : "periodic_watchdog";
         executor.execute(() -> {
             try {
-                VietHoaGuard.startServiceSafely(this, VietHoaGuardService.ACTION_START);
-                VietHoaGuard.restoreIfNeeded(this, "periodic_watchdog", false);
+                VietHoaGuard.syncRuntime(VietHoaGuardJobService.this, true);
+                VietHoaGuard.restoreIfNeeded(VietHoaGuardJobService.this, reason, false);
             } finally {
+                VietHoaGuard.scheduleAlarmWatchdog(VietHoaGuardJobService.this);
                 jobFinished(params, false);
             }
         });

@@ -56,6 +56,15 @@ pub struct UsbAuthOutcome {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartPowerStatus {
+    pub known: bool,
+    pub no_restrict: bool,
+    pub locked: bool,
+    pub auto_start: bool,
+    pub state: String,
+}
+
 static RUNTIME: OnceLock<Mutex<RuntimeAdbState>> = OnceLock::new();
 
 fn runtime_mutex() -> &'static Mutex<RuntimeAdbState> {
@@ -472,6 +481,63 @@ pub fn grant_background_guard_exemptions(key_dir: &Path, pkg: &str) -> bool {
     )
 }
 
+pub fn parse_smartpower_appstate(stdout: &str, pkg: &str) -> SmartPowerStatus {
+    let trimmed_pkg = pkg.trim();
+    if trimmed_pkg.is_empty() {
+        return SmartPowerStatus::default();
+    }
+    let header_prefix = format!("#{trimmed_pkg}(");
+    let mut status = SmartPowerStatus::default();
+    let mut in_block = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_block {
+            if line.starts_with(&header_prefix) {
+                in_block = true;
+                status.known = true;
+                for token in line.split_whitespace() {
+                    if let Some(st) = token.strip_prefix("state=") {
+                        status.state = st.to_owned();
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            break;
+        }
+        for token in line.split_whitespace() {
+            if let Some(val) = token.strip_prefix("noRestrict=") {
+                status.no_restrict = val == "true";
+            } else if let Some(val) = token.strip_prefix("locked=") {
+                status.locked = val == "true";
+            } else if let Some(val) = token.strip_prefix("autoStart=") {
+                status.auto_start = val == "true";
+            }
+        }
+    }
+    status
+}
+
+pub fn inspect_smartpower_via_adb(key_dir: &Path, pkg: &str) -> SmartPowerStatus {
+    if !is_safe_package_name(pkg) || !is_ready_state(&get_snapshot().state) {
+        return SmartPowerStatus::default();
+    }
+    let safe = pkg.trim();
+    let cmd = format!("cmd smartpower appstate 2>/dev/null | grep -A 5 '#{safe}('");
+    let Ok((res, _)) = exec_session(key_dir, &cmd) else {
+        return SmartPowerStatus::default();
+    };
+    if res.exit_code != 0 {
+        return SmartPowerStatus::default();
+    }
+    parse_smartpower_appstate(&res.stdout, safe)
+}
+
 pub fn is_theme_installed_via_adb(key_dir: &Path, theme_id: &str) -> Option<bool> {
     if !is_safe_theme_id(theme_id) {
         return None;
@@ -685,5 +751,54 @@ mod tests {
         let loaded = read_persisted_state(&dir).expect("read");
         assert_eq!(loaded.last_tls_port, Some(41234));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_smartpower_appstate() {
+        let hibernated = "\
+#dev.hypervh.mi(10259) state=hibernation    workingState is 0
+    minAdj=730 minPriority=431 hdur=600000
+    proc size=1
+    noRestrict=false locked=false autoStart=true sysSign=false sysApp=false is64Bit=true appCategory=-1
+        name=dev.hypervh.mi(16887)  state=hibernation
+#com.zing.zalo(10299) state=inactive    workingState is 0
+    noRestrict=true locked=true autoStart=true
+";
+        assert_eq!(
+            parse_smartpower_appstate(hibernated, "dev.hypervh.mi"),
+            SmartPowerStatus {
+                known: true,
+                no_restrict: false,
+                locked: false,
+                auto_start: true,
+                state: "hibernation".to_owned(),
+            }
+        );
+
+        let unrestricted = "\
+#dev.platformnext.vpn(10281) state=inactive    workingState is 0
+    minAdj=701 minPriority=31 hdur=0
+    proc size=2
+    noRestrict=true locked=true autoStart=false sysSign=false sysApp=false is64Bit=true appCategory=-1
+";
+        assert_eq!(
+            parse_smartpower_appstate(unrestricted, "dev.platformnext.vpn"),
+            SmartPowerStatus {
+                known: true,
+                no_restrict: true,
+                locked: true,
+                auto_start: false,
+                state: "inactive".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            parse_smartpower_appstate(unrestricted, "dev.hypervh.mi"),
+            SmartPowerStatus::default()
+        );
+        assert_eq!(
+            parse_smartpower_appstate("", "dev.hypervh.mi"),
+            SmartPowerStatus::default()
+        );
     }
 }

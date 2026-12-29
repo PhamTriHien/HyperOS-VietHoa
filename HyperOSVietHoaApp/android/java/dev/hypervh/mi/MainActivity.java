@@ -1019,12 +1019,11 @@ public final class MainActivity extends Activity {
         executor.execute(() -> {
             boolean adbReady = ThemeBridge.isReadyStatus(ThemeBridge.getStatus());
             VietHoaGuard.LiveStatus st = VietHoaGuard.inspectLiveState(appCtx, adbReady);
-            boolean batteryUnrestricted = ThemeBridge.isIgnoringBatteryOptimizations(appCtx);
-            postToActiveUi(act -> act.renderGuardCard(st, batteryUnrestricted));
+            postToActiveUi(act -> act.renderGuardCard(st));
         });
     }
 
-    private void renderGuardCard(VietHoaGuard.LiveStatus st, boolean batteryUnrestricted) {
+    private void renderGuardCard(VietHoaGuard.LiveStatus st) {
         latestGuardStatus = st;
         updatingGuardSwitch = true;
         autoKeepSwitch.setChecked(st.autoKeepEnabled);
@@ -1081,19 +1080,31 @@ public final class MainActivity extends Activity {
             );
         }
 
-        if (st.autoKeepEnabled && !batteryUnrestricted) {
+        if (st.autoKeepEnabled && !st.batteryUnrestricted) {
             guardActionBtn.setText("Cài đặt pin");
             guardActionBtn.setTextColor(colorText);
             guardActionBtn.setBackground(roundedBox(colorCard, colorBorder, 1, 10));
             guardActionBtn.setEnabled(!busy);
             guardActionBtn.setVisibility(View.VISIBLE);
             guardHintView.setText(
-                "Nên bật Tự khởi chạy và Không hạn chế pin để tự động khôi phục ổn định khi chạy ngầm."
+                "Chọn Không hạn chế pin và khóa app ở Đa nhiệm để máy không đóng băng khi chạy ngầm."
             );
         } else {
             guardActionBtn.setVisibility(View.GONE);
             if (!st.autoKeepEnabled) {
                 guardHintView.setText("Bật để ứng dụng chạy ngầm tự động áp dụng lại khi mất hiệu lực Tiếng Việt.");
+            } else if (st.smartPowerKnown && !st.smartPowerLocked) {
+                if (st.lastAutoRestoreMs > 0L) {
+                    guardHintView.setText(
+                        "Đã tự động khôi phục gần nhất lúc "
+                            + VietHoaGuard.formatClockTime(st.lastAutoRestoreMs)
+                            + ". Nên khóa app ở Đa nhiệm để tránh bị dọn khi vuốt đóng."
+                    );
+                } else {
+                    guardHintView.setText(
+                        "Đang chạy ngầm giữ Việt hoá. Nên khóa app ở Đa nhiệm để tránh bị dọn khi vuốt đóng."
+                    );
+                }
             } else if (st.lastAutoRestoreMs > 0L) {
                 guardHintView.setText(
                     "Đã tự động khôi phục gần nhất lúc " + VietHoaGuard.formatClockTime(st.lastAutoRestoreMs) + "."
@@ -1159,22 +1170,10 @@ public final class MainActivity extends Activity {
             return;
         }
         if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
-            setBusy(true);
-            executor.execute(() -> {
-                boolean ok = ThemeBridge.grantBackgroundGuardExemptions(MainActivity.this);
-                runOnUiThread(() -> {
-                    setBusy(false);
-                    refreshGuardCardAsync();
-                    if (ok) {
-                        showMessage("Đã cấp quyền chạy ngầm và không hạn chế pin tự động.", false);
-                    } else {
-                        ThemeBridge.openAppSettings(MainActivity.this);
-                    }
-                });
-            });
-        } else {
-            ThemeBridge.openAppSettings(this);
+            final Context appCtx = getApplicationContext();
+            executor.execute(() -> ThemeBridge.grantBackgroundGuardExemptions(appCtx));
         }
+        ThemeBridge.openBatteryNoRestrictSettings(this);
     }
 
     private void triggerImmediateThemeRestore() {

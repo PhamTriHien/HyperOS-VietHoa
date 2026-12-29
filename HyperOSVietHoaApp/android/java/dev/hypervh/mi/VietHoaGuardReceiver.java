@@ -3,11 +3,17 @@ package dev.hypervh.mi;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class VietHoaGuardReceiver extends BroadcastReceiver {
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    private static final long RECEIVER_FINISH_TIMEOUT_MS = 7_500L;
+    private static final long WAKE_LOCK_TIMEOUT_MS = 25_000L;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -19,27 +25,83 @@ public final class VietHoaGuardReceiver extends BroadcastReceiver {
             return;
         }
         if (!VietHoaGuard.isAutoKeepEnabled(appCtx)) {
+            VietHoaGuard.stopRuntime(appCtx);
             return;
         }
         String action = intent.getAction();
-        VietHoaGuard.scheduleWatchdogJob(appCtx);
-        VietHoaGuard.startServiceSafely(appCtx, VietHoaGuardService.ACTION_START);
+        VietHoaGuard.syncRuntime(appCtx, true);
 
-        boolean shouldCheckImmediately = Intent.ACTION_BOOT_COMPLETED.equals(action)
+        boolean isAlarmTick = VietHoaGuard.ACTION_ALARM_TICK.equals(action);
+        boolean shouldCheckImmediately = isAlarmTick
+            || Intent.ACTION_BOOT_COMPLETED.equals(action)
             || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)
             || Intent.ACTION_LOCALE_CHANGED.equals(action);
         if (!shouldCheckImmediately) {
             return;
         }
 
-        PendingResult pending = goAsync();
-        boolean ignoreCooldown = Intent.ACTION_LOCALE_CHANGED.equals(action);
+        final PowerManager.WakeLock wakeLock = acquireShortWakeLock(appCtx);
+        final PendingResult pending = goAsync();
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        final Runnable finishOnce = () -> {
+            if (finished.compareAndSet(false, true)) {
+                try {
+                    pending.finish();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        mainHandler.postDelayed(finishOnce, RECEIVER_FINISH_TIMEOUT_MS);
+
+        final boolean ignoreCooldown = Intent.ACTION_LOCALE_CHANGED.equals(action);
         EXECUTOR.execute(() -> {
             try {
-                VietHoaGuard.restoreIfNeeded(appCtx, action, ignoreCooldown);
+                if (isAlarmTick) {
+                    VietHoaGuard.LiveStatus pre = VietHoaGuard.inspectLiveState(appCtx, false);
+                    if (pre.needsThemeRestore() || pre.needsLocaleRestore()) {
+                        VietHoaGuard.scheduleImmediateRestoreJob(appCtx);
+                        VietHoaGuard.restoreIfNeeded(appCtx, "alarm_watchdog", false);
+                    }
+                } else {
+                    VietHoaGuard.restoreIfNeeded(appCtx, action, ignoreCooldown);
+                }
             } finally {
-                pending.finish();
+                try {
+                    VietHoaGuard.scheduleAlarmWatchdog(appCtx);
+                } catch (Throwable ignored) {
+                }
+                releaseQuietly(wakeLock);
+                mainHandler.removeCallbacks(finishOnce);
+                finishOnce.run();
             }
         });
+    }
+
+    private static PowerManager.WakeLock acquireShortWakeLock(Context ctx) {
+        try {
+            PowerManager pm = ctx.getSystemService(PowerManager.class);
+            if (pm == null) {
+                return null;
+            }
+            PowerManager.WakeLock wl = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "dev.hypervh.mi:VietHoaGuardAlarm"
+            );
+            wl.setReferenceCounted(false);
+            wl.acquire(WAKE_LOCK_TIMEOUT_MS);
+            return wl;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseQuietly(PowerManager.WakeLock wakeLock) {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.release();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 }

@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "hyper_vh_app"
-version = "1.0.12"
+version = "1.0.13"
 dependencies = [
  "aes-gcm",
  "android_logger",

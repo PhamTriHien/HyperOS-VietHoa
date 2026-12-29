@@ -25,6 +25,7 @@ public final class VietHoaGuardService extends Service {
     private static final long WAKE_LOCK_TIMEOUT_MS = 25_000L;
 
     private static volatile boolean running = false;
+    private static volatile boolean foregroundRunning = false;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -34,6 +35,10 @@ public final class VietHoaGuardService extends Service {
 
     public static boolean isRunning() {
         return running;
+    }
+
+    public static boolean isForegroundRunning() {
+        return foregroundRunning;
     }
 
     private final LocalAdbManager.Listener adbObserver = state -> {
@@ -88,14 +93,39 @@ public final class VietHoaGuardService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action) || !VietHoaGuard.isAutoKeepEnabled(this)) {
             running = false;
+            foregroundRunning = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        startForegroundCompat();
+        try {
+            startForegroundCompat();
+            foregroundRunning = true;
+        } catch (Throwable ignored) {
+            foregroundRunning = false;
+            running = false;
+            VietHoaGuard.syncRuntime(this, true);
+            final int currentStartId = startId;
+            executor.execute(() -> {
+                PowerManager.WakeLock wakeLock = acquireShortWakeLock();
+                try {
+                    VietHoaGuard.restoreIfNeeded(
+                        VietHoaGuardService.this,
+                        "service_bg_fallback",
+                        false
+                    );
+                } finally {
+                    releaseQuietly(wakeLock);
+                    stopSelf(currentStartId);
+                }
+            });
+            return START_NOT_STICKY;
+        }
+
         running = true;
         VietHoaGuard.scheduleWatchdogJob(this);
+        VietHoaGuard.scheduleAlarmWatchdog(this);
 
         if (ACTION_FORCE_RESTORE.equals(action)) {
             dispatchEvent("force_restore");
@@ -111,6 +141,7 @@ public final class VietHoaGuardService extends Service {
     public void onTaskRemoved(Intent rootIntent) {
         if (VietHoaGuard.isAutoKeepEnabled(this)) {
             VietHoaGuard.scheduleWatchdogJob(this);
+            VietHoaGuard.scheduleAlarmWatchdog(this);
         }
         super.onTaskRemoved(rootIntent);
     }
@@ -118,6 +149,7 @@ public final class VietHoaGuardService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        foregroundRunning = false;
         mainHandler.removeCallbacksAndMessages(null);
         LocalAdbManager.getInstance().removeObserver(adbObserver);
         unregisterWatchReceiver();

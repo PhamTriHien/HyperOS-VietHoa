@@ -1,5 +1,6 @@
 package dev.hypervh.mi;
 
+import android.app.AlarmManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -17,6 +18,7 @@ import android.content.res.Resources;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.LocaleList;
+import android.os.SystemClock;
 import android.os.UserManager;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -42,13 +44,17 @@ public final class VietHoaGuard {
     private static final String LEGACY_PENDING_UNLOCK = "auto_restore_pending_unlock";
 
     public static final String ACTION_STATE_CHANGED = "dev.hypervh.mi.action.GUARD_STATE_CHANGED";
+    public static final String ACTION_ALARM_TICK = "dev.hypervh.mi.action.GUARD_ALARM_TICK";
     public static final String CHANNEL_GUARD = "viethoa_guard_status";
     public static final String CHANNEL_ALERT = "viethoa_guard_alert";
     public static final int NOTIF_ID_GUARD = 4201;
     public static final int NOTIF_ID_ALERT = 4202;
     public static final int WATCHDOG_JOB_ID = 4210;
+    public static final int WATCHDOG_NOW_JOB_ID = 4211;
+    public static final int WATCHDOG_ALARM_REQ_CODE = 4212;
 
     private static final long WATCHDOG_INTERVAL_MS = 15L * 60L * 1000L;
+    private static final long MIN_ALARM_DELAY_MS = 30_000L;
     private static final AtomicBoolean LEGACY_MIGRATED = new AtomicBoolean(false);
 
     public enum OverlayState {
@@ -77,6 +83,11 @@ public final class VietHoaGuard {
         public final String targetThemeId;
         public final boolean autoKeepEnabled;
         public final long lastAutoRestoreMs;
+        public final boolean batteryUnrestricted;
+        public final boolean smartPowerKnown;
+        public final boolean smartPowerNoRestrict;
+        public final boolean smartPowerLocked;
+        public final boolean smartPowerHibernated;
 
         public LiveStatus(
             OverlayState overlayState,
@@ -85,7 +96,12 @@ public final class VietHoaGuard {
             String currentLocaleLabel,
             String targetThemeId,
             boolean autoKeepEnabled,
-            long lastAutoRestoreMs
+            long lastAutoRestoreMs,
+            boolean batteryUnrestricted,
+            boolean smartPowerKnown,
+            boolean smartPowerNoRestrict,
+            boolean smartPowerLocked,
+            boolean smartPowerHibernated
         ) {
             this.overlayState = overlayState;
             this.localeVietnamese = localeVietnamese;
@@ -94,6 +110,11 @@ public final class VietHoaGuard {
             this.targetThemeId = targetThemeId;
             this.autoKeepEnabled = autoKeepEnabled;
             this.lastAutoRestoreMs = lastAutoRestoreMs;
+            this.batteryUnrestricted = batteryUnrestricted;
+            this.smartPowerKnown = smartPowerKnown;
+            this.smartPowerNoRestrict = smartPowerNoRestrict;
+            this.smartPowerLocked = smartPowerLocked;
+            this.smartPowerHibernated = smartPowerHibernated;
         }
 
         public boolean hasInstalledTheme() {
@@ -413,11 +434,14 @@ public final class VietHoaGuard {
     public static LiveStatus inspectLiveState(Context ctx, boolean allowAdbFallback) {
         Context appCtx = ctx.getApplicationContext();
         ensureLegacyMigrated(appCtx);
+        boolean aospUnrestricted = ThemeBridge.isIgnoringBatteryOptimizations(appCtx);
         try {
             JSONObject req = new JSONObject();
             req.put("state_dir", getGuardStateDir(appCtx).getAbsolutePath());
             req.put("key_dir", LocalAdbManager.getKeyDir(appCtx).getAbsolutePath());
+            req.put("package_name", appCtx.getPackageName());
             req.put("allow_adb_fallback", allowAdbFallback);
+            req.put("aosp_battery_unrestricted", aospUnrestricted);
             req.put("system_locale_hint", readSystemLocaleHint(appCtx));
             req.put("settings_label_hint", "");
             JSONObject obj = new JSONObject(NativeThemeEngine.nativeGuardInspectLive(req.toString()));
@@ -438,10 +462,28 @@ public final class VietHoaGuard {
                 obj.optString("current_locale_label", tag),
                 obj.optString("target_theme_id", ""),
                 obj.optBoolean("auto_keep_enabled", false),
-                obj.optLong("last_auto_restore_ms", 0L)
+                obj.optLong("last_auto_restore_ms", 0L),
+                obj.optBoolean("battery_unrestricted", aospUnrestricted),
+                obj.optBoolean("smartpower_known", false),
+                obj.optBoolean("smartpower_no_restrict", false),
+                obj.optBoolean("smartpower_locked", false),
+                obj.optBoolean("smartpower_hibernated", false)
             );
         } catch (Throwable ignored) {
-            return new LiveStatus(OverlayState.UNKNOWN, true, "", "", "", false, 0L);
+            return new LiveStatus(
+                OverlayState.UNKNOWN,
+                true,
+                "",
+                "",
+                "",
+                false,
+                0L,
+                aospUnrestricted,
+                false,
+                false,
+                false,
+                false
+            );
         }
     }
 
@@ -607,8 +649,13 @@ public final class VietHoaGuard {
             if (step.optBoolean("notify_state_changed", false)) {
                 notifyStateChanged(appCtx);
             }
-            return parseOutcome(step.optString("outcome", "NEEDS_USER_TAP"));
+            RestoreOutcome out = parseOutcome(step.optString("outcome", "NEEDS_USER_TAP"));
+            if (out != RestoreOutcome.SKIPPED_DISABLED && out != RestoreOutcome.SKIPPED_NO_THEME) {
+                scheduleAlarmWatchdog(appCtx);
+            }
+            return out;
         } catch (Throwable ignored) {
+            scheduleAlarmWatchdog(appCtx);
             return RestoreOutcome.NEEDS_USER_TAP;
         }
     }
@@ -639,20 +686,57 @@ public final class VietHoaGuard {
     }
 
     public static void syncRuntime(Context ctx) {
+        syncRuntime(ctx, false);
+    }
+
+    public static void syncRuntime(Context ctx, boolean fromBackground) {
         Context appCtx = ctx.getApplicationContext();
-        if (!isAutoKeepEnabled(appCtx)) {
-            stopRuntime(appCtx);
+        if (!isUserUnlocked(appCtx)) {
             return;
         }
-        scheduleWatchdogJob(appCtx);
-        if (!VietHoaGuardService.isRunning()) {
-            startServiceSafely(appCtx, VietHoaGuardService.ACTION_START);
+        ensureLegacyMigrated(appCtx);
+        try {
+            String raw = NativeThemeEngine.nativeGuardPlanRuntimeSync(
+                getGuardStateDir(appCtx).getAbsolutePath(),
+                fromBackground,
+                VietHoaGuardService.isForegroundRunning()
+            );
+            JSONObject plan = new JSONObject(raw);
+            if (!plan.optBoolean("keep_active", false)) {
+                stopRuntime(appCtx);
+                return;
+            }
+            if (plan.optBoolean("schedule_job", true)) {
+                scheduleWatchdogJob(appCtx);
+            }
+            if (plan.optBoolean("schedule_alarm", true)) {
+                scheduleAlarmWatchdogWithDelay(
+                    appCtx,
+                    plan.optLong("alarm_delay_ms", WATCHDOG_INTERVAL_MS),
+                    plan.optBoolean("alarm_prefer_exact", true)
+                );
+            }
+            if (plan.optBoolean("start_fgs", false)) {
+                startServiceSafely(appCtx, VietHoaGuardService.ACTION_START);
+            }
+        } catch (Throwable ignored) {
+            if (!isAutoKeepEnabled(appCtx)) {
+                stopRuntime(appCtx);
+                return;
+            }
+            scheduleWatchdogJob(appCtx);
+            scheduleAlarmWatchdog(appCtx);
+            if (!fromBackground && !VietHoaGuardService.isForegroundRunning()) {
+                startServiceSafely(appCtx, VietHoaGuardService.ACTION_START);
+            }
         }
     }
 
     public static void stopRuntime(Context ctx) {
         Context appCtx = ctx.getApplicationContext();
         cancelWatchdogJob(appCtx);
+        cancelImmediateRestoreJob(appCtx);
+        cancelAlarmWatchdog(appCtx);
         dismissAlertNotification(appCtx);
         try {
             Intent stop = new Intent(appCtx, VietHoaGuardService.class);
@@ -681,6 +765,88 @@ public final class VietHoaGuard {
         }
     }
 
+    public static void scheduleAlarmWatchdog(Context ctx) {
+        Context appCtx = ctx.getApplicationContext();
+        if (!isUserUnlocked(appCtx)) {
+            return;
+        }
+        ensureLegacyMigrated(appCtx);
+        try {
+            String raw = NativeThemeEngine.nativeGuardPlanAlarm(
+                getGuardStateDir(appCtx).getAbsolutePath()
+            );
+            JSONObject plan = new JSONObject(raw);
+            if (!plan.optBoolean("should_schedule", false)) {
+                cancelAlarmWatchdog(appCtx);
+                return;
+            }
+            scheduleAlarmWatchdogWithDelay(
+                appCtx,
+                plan.optLong("delay_ms", WATCHDOG_INTERVAL_MS),
+                plan.optBoolean("prefer_exact", true)
+            );
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void scheduleAlarmWatchdogWithDelay(
+        Context ctx,
+        long delayMs,
+        boolean preferExact
+    ) {
+        Context appCtx = ctx.getApplicationContext();
+        AlarmManager am = appCtx.getSystemService(AlarmManager.class);
+        if (am == null) {
+            return;
+        }
+        Intent intent = new Intent(appCtx, VietHoaGuardReceiver.class);
+        intent.setAction(ACTION_ALARM_TICK);
+        PendingIntent pi = PendingIntent.getBroadcast(
+            appCtx,
+            WATCHDOG_ALARM_REQ_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        long safeDelay = Math.max(MIN_ALARM_DELAY_MS, delayMs);
+        long triggerAt = SystemClock.elapsedRealtime() + safeDelay;
+        try {
+            boolean canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                || am.canScheduleExactAlarms();
+            if (preferExact && canExact) {
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                    return;
+                } catch (SecurityException ignored) {
+                }
+            }
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void cancelAlarmWatchdog(Context ctx) {
+        Context appCtx = ctx.getApplicationContext();
+        AlarmManager am = appCtx.getSystemService(AlarmManager.class);
+        if (am == null) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(appCtx, VietHoaGuardReceiver.class);
+            intent.setAction(ACTION_ALARM_TICK);
+            PendingIntent pi = PendingIntent.getBroadcast(
+                appCtx,
+                WATCHDOG_ALARM_REQ_CODE,
+                intent,
+                PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE
+            );
+            if (pi != null) {
+                am.cancel(pi);
+                pi.cancel();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void scheduleWatchdogJob(Context ctx) {
         Context appCtx = ctx.getApplicationContext();
         JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
@@ -694,6 +860,33 @@ public final class VietHoaGuard {
             .build();
         try {
             scheduler.schedule(job);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void scheduleImmediateRestoreJob(Context ctx) {
+        Context appCtx = ctx.getApplicationContext();
+        JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
+        if (scheduler == null || scheduler.getPendingJob(WATCHDOG_NOW_JOB_ID) != null) {
+            return;
+        }
+        ComponentName component = new ComponentName(appCtx, VietHoaGuardJobService.class);
+        JobInfo job = new JobInfo.Builder(WATCHDOG_NOW_JOB_ID, component)
+            .setOverrideDeadline(0L)
+            .build();
+        try {
+            scheduler.schedule(job);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void cancelImmediateRestoreJob(Context ctx) {
+        JobScheduler scheduler = ctx.getApplicationContext().getSystemService(JobScheduler.class);
+        if (scheduler == null) {
+            return;
+        }
+        try {
+            scheduler.cancel(WATCHDOG_NOW_JOB_ID);
         } catch (Throwable ignored) {
         }
     }
@@ -736,7 +929,7 @@ public final class VietHoaGuard {
     }
 
     public static void updateGuardServiceNotification(Context ctx) {
-        if (!VietHoaGuardService.isRunning()) {
+        if (!VietHoaGuardService.isForegroundRunning()) {
             return;
         }
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);

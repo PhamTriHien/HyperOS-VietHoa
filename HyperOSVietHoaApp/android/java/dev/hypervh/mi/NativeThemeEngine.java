@@ -54,6 +54,14 @@ public final class NativeThemeEngine {
 
     public static native String nativeGuardInspectLive(String requestJson);
 
+    public static native String nativeGuardPlanAlarm(String stateDir);
+
+    public static native String nativeGuardPlanRuntimeSync(
+        String stateDir,
+        boolean fromBackground,
+        boolean serviceRunningFg
+    );
+
     public static native String nativeGuardPlanEvent(String stateDir, String action);
 
     public static native String nativeGuardBeginRestore(String requestJson);

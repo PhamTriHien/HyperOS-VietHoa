@@ -174,6 +174,22 @@ public final class ThemeBridge {
         }
     }
 
+    public static boolean openBatteryNoRestrictSettings(Context ctx) {
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + ctx.getPackageName())
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (ctx.getPackageManager().resolveActivity(intent, 0) != null) {
+                ctx.startActivity(intent);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return openAppSettings(ctx);
+    }
+
     public static boolean openAppSettings(Context ctx) {
         Intent appDetails = new Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

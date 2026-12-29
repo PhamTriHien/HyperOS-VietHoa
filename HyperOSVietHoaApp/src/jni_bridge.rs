@@ -16,10 +16,10 @@ use crate::adb_session::{
 use crate::guard::{
     BeginRestoreRequest, FinishDirectRestoreRequest, ImmediateRestoreRequest, InspectLiveRequest,
     InstallThemeRequest, LegacyMigrationRequest, ResetStockRequest, begin_restore,
-    finish_direct_restore, get_state_view, inspect_live_state, install_bundled_theme,
-    migrate_legacy_state, on_stock_reset, on_theme_installed, plan_trigger_event,
-    prepare_immediate_restore, record_apply_triggered, reset_to_stock, resolve_target_theme_id,
-    set_auto_keep_enabled,
+    finish_direct_restore, get_state_view, inspect_live_request, install_bundled_theme,
+    migrate_legacy_state, on_stock_reset, on_theme_installed, plan_alarm_schedule,
+    plan_runtime_sync, plan_trigger_event, prepare_immediate_restore, record_apply_triggered,
+    reset_to_stock, resolve_target_theme_id, set_auto_keep_enabled,
 };
 use crate::mtz_importer::{inspect_mtz, verify_sha256};
 use crate::updater::{check_for_update, clean_update_cache, download_and_verify_in_cache};
@@ -460,14 +460,44 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardInspectL
         let raw = read_jstring(&mut env, &request_json)?;
         let req: InspectLiveRequest =
             serde_json::from_str(&raw).map_err(|e| format!("Yêu cầu không hợp lệ: {e}"))?;
-        let status = inspect_live_state(
-            Path::new(&req.state_dir),
-            Path::new(&req.key_dir),
-            req.allow_adb_fallback,
-            &req.system_locale_hint,
-            &req.settings_label_hint,
-        );
+        let status = inspect_live_request(&req);
         serde_json::to_string(&status).map_err(|e| format!("Lỗi mã hóa JSON: {e}"))
+    });
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardPlanAlarm(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+) -> jstring {
+    init_logger_once();
+    let out = run_json("Lỗi lập lịch báo thức canh ngầm", || {
+        let dir = read_jstring(&mut env, &state_dir)?;
+        serde_json::to_string(&plan_alarm_schedule(Path::new(&dir)))
+            .map_err(|e| format!("Lỗi mã hóa JSON: {e}"))
+    });
+    to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardPlanRuntimeSync(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+    from_background: jboolean,
+    service_running_fg: jboolean,
+) -> jstring {
+    init_logger_once();
+    let out = run_json("Lỗi đồng bộ vòng đời canh ngầm", || {
+        let dir = read_jstring(&mut env, &state_dir)?;
+        let plan = plan_runtime_sync(
+            Path::new(&dir),
+            from_background == JNI_TRUE,
+            service_running_fg == JNI_TRUE,
+        );
+        serde_json::to_string(&plan).map_err(|e| format!("Lỗi mã hóa JSON: {e}"))
     });
     to_jstring(&mut env, &out)
 }

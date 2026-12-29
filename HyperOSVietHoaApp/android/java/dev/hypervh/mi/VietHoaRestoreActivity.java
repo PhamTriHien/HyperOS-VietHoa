@@ -17,8 +17,7 @@ public final class VietHoaRestoreActivity extends Activity {
         VietHoaGuard.dismissAlertNotification(appCtx);
 
         if (VietHoaGuard.isAutoKeepEnabled(appCtx)) {
-            VietHoaGuard.scheduleWatchdogJob(appCtx);
-            VietHoaGuard.startServiceSafely(appCtx, VietHoaGuardService.ACTION_START);
+            VietHoaGuard.syncRuntime(appCtx, false);
         }
 
         final String themeId = VietHoaGuard.resolveTargetThemeId(appCtx);

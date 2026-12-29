@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::adb_session::{
-    auto_apply_theme_via_adb, build_guard_exemptions_shell, detect_current_locale,
-    detect_device_theme_profile, ensure_device_locale, format_locale_label, get_snapshot,
-    grant_background_guard_exemptions, is_ready_state, is_safe_theme_id,
-    is_theme_installed_via_adb, is_theme_overlay_active_via_adb, normalize_primary_locale,
-    probe_session, set_device_locale, silent_apply_theme_via_adb,
+    SmartPowerStatus, auto_apply_theme_via_adb, build_guard_exemptions_shell,
+    detect_current_locale, detect_device_theme_profile, ensure_device_locale, format_locale_label,
+    get_snapshot, grant_background_guard_exemptions, inspect_smartpower_via_adb, is_ready_state,
+    is_safe_theme_id, is_theme_installed_via_adb, is_theme_overlay_active_via_adb,
+    normalize_primary_locale, probe_session, set_device_locale, silent_apply_theme_via_adb,
 };
 use crate::mtz_importer::{
     build_install_script, build_install_script_with_extras, build_reset_script,
@@ -25,6 +25,8 @@ pub const APPLY_GRACE_WINDOW_MS: u64 = 60_000;
 pub const ADB_POLL_TIMEOUT_MS: u64 = 15_000;
 pub const DIRECT_POLL_TIMEOUT_MS: u64 = 12_000;
 pub const POLL_STEP_MS: u64 = 1_500;
+pub const ALARM_WATCHDOG_INTERVAL_MS: u64 = 15 * 60_000;
+pub const ALARM_FAST_RETRY_MS: u64 = 3 * 60_000;
 
 pub const THEME_RUNTIME_DIR: &str = "/data/system/theme";
 const CORE_THEME_PROBES: &[&str] = &[
@@ -147,6 +149,28 @@ pub struct LiveStatus {
     pub last_auto_restore_ms: u64,
     pub pending_on_unlock: bool,
     pub within_grace_window: bool,
+    pub battery_unrestricted: bool,
+    pub smartpower_known: bool,
+    pub smartpower_no_restrict: bool,
+    pub smartpower_locked: bool,
+    pub smartpower_hibernated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlarmPlan {
+    pub should_schedule: bool,
+    pub delay_ms: u64,
+    pub prefer_exact: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeSyncPlan {
+    pub keep_active: bool,
+    pub schedule_job: bool,
+    pub schedule_alarm: bool,
+    pub alarm_delay_ms: u64,
+    pub alarm_prefer_exact: bool,
+    pub start_fgs: bool,
 }
 
 impl LiveStatus {
@@ -238,7 +262,11 @@ pub struct InspectLiveRequest {
     pub state_dir: String,
     pub key_dir: String,
     #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
     pub allow_adb_fallback: bool,
+    #[serde(default = "default_true")]
+    pub aosp_battery_unrestricted: bool,
     #[serde(default)]
     pub system_locale_hint: String,
     #[serde(default)]
@@ -357,6 +385,10 @@ pub struct ResetStockResult {
 
 fn default_legacy_port() -> i32 {
     -1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -629,18 +661,22 @@ fn detect_effective_locale(
     system_locale_hint.trim().to_owned()
 }
 
-pub fn inspect_live_state(
+fn build_live_status(
     state_dir: &Path,
     key_dir: &Path,
     allow_adb_fallback: bool,
     system_locale_hint: &str,
     settings_label_hint: &str,
+    aosp_battery_unrestricted: bool,
+    sp: &SmartPowerStatus,
 ) -> LiveStatus {
     let view = get_state_view(state_dir);
     let overlay = detect_overlay_state(key_dir, allow_adb_fallback, settings_label_hint);
     let locale_tag = detect_effective_locale(key_dir, allow_adb_fallback, system_locale_hint);
     let locale_vi = locale_tag.to_ascii_lowercase().starts_with("vi");
     let locale_label = format_locale_label(&locale_tag);
+    let battery_unrestricted = aosp_battery_unrestricted && (!sp.known || sp.no_restrict);
+    let smartpower_hibernated = sp.known && sp.state.eq_ignore_ascii_case("hibernation");
 
     LiveStatus {
         overlay_state: overlay.to_owned(),
@@ -652,6 +688,100 @@ pub fn inspect_live_state(
         last_auto_restore_ms: view.last_auto_restore_ms,
         pending_on_unlock: view.pending_on_unlock,
         within_grace_window: view.within_grace_window,
+        battery_unrestricted,
+        smartpower_known: sp.known,
+        smartpower_no_restrict: sp.no_restrict,
+        smartpower_locked: sp.locked,
+        smartpower_hibernated,
+    }
+}
+
+pub fn inspect_live_state(
+    state_dir: &Path,
+    key_dir: &Path,
+    allow_adb_fallback: bool,
+    system_locale_hint: &str,
+    settings_label_hint: &str,
+) -> LiveStatus {
+    build_live_status(
+        state_dir,
+        key_dir,
+        allow_adb_fallback,
+        system_locale_hint,
+        settings_label_hint,
+        true,
+        &SmartPowerStatus::default(),
+    )
+}
+
+pub fn inspect_live_request(req: &InspectLiveRequest) -> LiveStatus {
+    let key_dir = Path::new(&req.key_dir);
+    let pkg = req.package_name.trim();
+    let sp = if req.allow_adb_fallback && !pkg.is_empty() {
+        inspect_smartpower_via_adb(key_dir, pkg)
+    } else {
+        SmartPowerStatus::default()
+    };
+    build_live_status(
+        Path::new(&req.state_dir),
+        key_dir,
+        req.allow_adb_fallback,
+        &req.system_locale_hint,
+        &req.settings_label_hint,
+        req.aosp_battery_unrestricted,
+        &sp,
+    )
+}
+
+pub fn plan_alarm_schedule(state_dir: &Path) -> AlarmPlan {
+    let state = {
+        let _guard = lock_state();
+        read_state_unlocked(state_dir)
+    };
+    if !is_effective_auto_keep(&state) {
+        return AlarmPlan {
+            should_schedule: false,
+            delay_ms: 0,
+            prefer_exact: false,
+        };
+    }
+    let delay_ms = if state.pending_on_unlock {
+        ALARM_FAST_RETRY_MS
+    } else if state.consecutive_failures > 0 {
+        compute_backoff_ms(state.consecutive_failures).min(ALARM_WATCHDOG_INTERVAL_MS)
+    } else {
+        ALARM_WATCHDOG_INTERVAL_MS
+    };
+    AlarmPlan {
+        should_schedule: true,
+        delay_ms,
+        prefer_exact: true,
+    }
+}
+
+pub fn plan_runtime_sync(
+    state_dir: &Path,
+    from_background: bool,
+    service_running_fg: bool,
+) -> RuntimeSyncPlan {
+    let alarm = plan_alarm_schedule(state_dir);
+    if !alarm.should_schedule {
+        return RuntimeSyncPlan {
+            keep_active: false,
+            schedule_job: false,
+            schedule_alarm: false,
+            alarm_delay_ms: 0,
+            alarm_prefer_exact: false,
+            start_fgs: false,
+        };
+    }
+    RuntimeSyncPlan {
+        keep_active: true,
+        schedule_job: true,
+        schedule_alarm: true,
+        alarm_delay_ms: alarm.delay_ms,
+        alarm_prefer_exact: alarm.prefer_exact,
+        start_fgs: !from_background && !service_running_fg,
     }
 }
 
@@ -1429,6 +1559,68 @@ mod tests {
             parse_locale_from_install_output("ORIG_LOCALE=zh-CN|zh-CN|zh-CN\nINSTALL_OK\n"),
             "zh-CN"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_alarm_and_runtime_sync_planners() {
+        let dir = temp_dir("alarm_plan");
+        let disabled = plan_alarm_schedule(&dir);
+        assert!(!disabled.should_schedule);
+        let sync_off = plan_runtime_sync(&dir, false, false);
+        assert!(!sync_off.keep_active);
+        assert!(!sync_off.start_fgs);
+
+        assert!(on_theme_installed(&dir, "abcd-1234"));
+        let healthy = plan_alarm_schedule(&dir);
+        assert!(healthy.should_schedule);
+        assert_eq!(healthy.delay_ms, ALARM_WATCHDOG_INTERVAL_MS);
+        assert!(healthy.prefer_exact);
+
+        let fg_sync = plan_runtime_sync(&dir, false, false);
+        assert!(fg_sync.keep_active);
+        assert!(fg_sync.schedule_job);
+        assert!(fg_sync.schedule_alarm);
+        assert!(fg_sync.start_fgs);
+
+        let fg_already = plan_runtime_sync(&dir, false, true);
+        assert!(!fg_already.start_fgs);
+
+        let bg_sync = plan_runtime_sync(&dir, true, false);
+        assert!(bg_sync.keep_active);
+        assert!(bg_sync.schedule_job);
+        assert!(bg_sync.schedule_alarm);
+        assert!(!bg_sync.start_fgs);
+
+        update_state(&dir, |s| {
+            s.pending_on_unlock = true;
+        });
+        assert_eq!(plan_alarm_schedule(&dir).delay_ms, ALARM_FAST_RETRY_MS);
+
+        update_state(&dir, |s| {
+            s.pending_on_unlock = false;
+            s.consecutive_failures = 1;
+        });
+        assert_eq!(plan_alarm_schedule(&dir).delay_ms, 120_000);
+
+        update_state(&dir, |s| {
+            s.consecutive_failures = 4;
+        });
+        assert_eq!(plan_alarm_schedule(&dir).delay_ms, ALARM_WATCHDOG_INTERVAL_MS);
+
+        let sp_restricted = SmartPowerStatus {
+            known: true,
+            no_restrict: false,
+            locked: false,
+            auto_start: true,
+            state: "hibernation".to_owned(),
+        };
+        let status = build_live_status(&dir, &dir, false, "vi-VN", "", true, &sp_restricted);
+        assert!(!status.battery_unrestricted);
+        assert!(status.smartpower_known);
+        assert!(!status.smartpower_no_restrict);
+        assert!(status.smartpower_hibernated);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
