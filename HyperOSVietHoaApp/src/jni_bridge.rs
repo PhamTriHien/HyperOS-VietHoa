@@ -17,9 +17,10 @@ use crate::guard::{
     BeginRestoreRequest, FinishDirectRestoreRequest, ImmediateRestoreRequest, InspectLiveRequest,
     InstallThemeRequest, LegacyMigrationRequest, ResetStockRequest, begin_restore,
     finish_direct_restore, get_state_view, inspect_live_request, install_bundled_theme,
-    migrate_legacy_state, on_stock_reset, on_theme_installed, plan_alarm_schedule,
-    plan_runtime_sync, plan_trigger_event, prepare_immediate_restore, record_apply_triggered,
-    reset_to_stock, resolve_target_theme_id, set_auto_keep_enabled,
+    mark_healthy_fast, migrate_legacy_state, on_stock_reset, on_theme_installed,
+    plan_alarm_schedule, plan_runtime_sync, plan_trigger_event, prepare_immediate_restore,
+    record_apply_triggered, reset_to_stock, resolve_target_theme_id, set_auto_keep_enabled,
+    trim_native_memory,
 };
 use crate::mtz_importer::{inspect_mtz, verify_sha256};
 use crate::updater::{check_for_update, clean_update_cache, download_and_verify_in_cache};
@@ -503,6 +504,32 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardPlanRunt
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardMarkHealthy(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+) -> jboolean {
+    init_logger_once();
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        let dir = read_jstring(&mut env, &state_dir).ok()?;
+        Some(mark_healthy_fast(Path::new(&dir)))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    bool_jni(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeTrimMemory(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    init_logger_once();
+    let _ = catch_unwind(AssertUnwindSafe(trim_native_memory));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeGuardPlanEvent(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -623,7 +650,9 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeUpdaterCheck(
     init_logger_once();
     let out = run_json("Lỗi kiểm tra bản cập nhật", || {
         let cur = read_jstring(&mut env, &current_version)?;
-        ok_value_json(check_for_update(&cur)?)
+        let res = check_for_update(&cur);
+        trim_native_memory();
+        ok_value_json(res?)
     });
     to_jstring(&mut env, &out)
 }
@@ -667,8 +696,9 @@ pub extern "system" fn Java_dev_hypervh_mi_NativeThemeEngine_nativeUpdaterDownlo
                     Ok::<(), jni::errors::Error>(())
                 });
             },
-        )?;
-        ok_value_json(verified)
+        );
+        trim_native_memory();
+        ok_value_json(verified?)
     });
     to_jstring(&mut env, &out)
 }

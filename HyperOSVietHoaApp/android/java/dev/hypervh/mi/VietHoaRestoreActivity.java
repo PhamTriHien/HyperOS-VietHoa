@@ -4,12 +4,8 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public final class VietHoaRestoreActivity extends Activity {
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -30,7 +26,7 @@ public final class VietHoaRestoreActivity extends Activity {
         }
 
         if (ThemeBridge.isReadyStatus(ThemeBridge.getStatus())) {
-            EXECUTOR.execute(() -> {
+            VietHoaGuard.sharedExecutor().execute(() -> {
                 VietHoaGuard.ImmediateRestoreOutcome outcome =
                     VietHoaGuard.prepareImmediateRestore(appCtx, themeId);
                 VietHoaGuard.notifyStateChanged(appCtx);

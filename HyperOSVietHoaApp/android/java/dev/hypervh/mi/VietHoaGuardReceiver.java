@@ -6,12 +6,9 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class VietHoaGuardReceiver extends BroadcastReceiver {
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final long RECEIVER_FINISH_TIMEOUT_MS = 7_500L;
     private static final long WAKE_LOCK_TIMEOUT_MS = 25_000L;
 
@@ -55,20 +52,30 @@ public final class VietHoaGuardReceiver extends BroadcastReceiver {
         mainHandler.postDelayed(finishOnce, RECEIVER_FINISH_TIMEOUT_MS);
 
         final boolean ignoreCooldown = Intent.ACTION_LOCALE_CHANGED.equals(action);
-        EXECUTOR.execute(() -> {
+        VietHoaGuard.sharedExecutor().execute(() -> {
             try {
                 if (isAlarmTick) {
                     VietHoaGuard.LiveStatus pre = VietHoaGuard.inspectLiveState(appCtx, false);
                     if (pre.needsThemeRestore() || pre.needsLocaleRestore()) {
                         VietHoaGuard.scheduleImmediateRestoreJob(appCtx);
                         VietHoaGuard.restoreIfNeeded(appCtx, "alarm_watchdog", false);
+                    } else {
+                        boolean changed = NativeThemeEngine.nativeGuardMarkHealthy(
+                            VietHoaGuard.getGuardStateDir(appCtx).getAbsolutePath()
+                        );
+                        VietHoaGuard.dismissAlertNotification(appCtx);
+                        if (changed) {
+                            VietHoaGuard.notifyStateChanged(appCtx);
+                        }
                     }
                 } else {
                     VietHoaGuard.restoreIfNeeded(appCtx, action, ignoreCooldown);
                 }
             } finally {
                 try {
+                    VietHoaGuard.scheduleContentTriggerJob(appCtx);
                     VietHoaGuard.scheduleAlarmWatchdog(appCtx);
+                    NativeThemeEngine.nativeTrimMemory();
                 } catch (Throwable ignored) {
                 }
                 releaseQuietly(wakeLock);

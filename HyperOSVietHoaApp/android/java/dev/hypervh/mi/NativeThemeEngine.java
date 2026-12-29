@@ -62,6 +62,10 @@ public final class NativeThemeEngine {
         boolean serviceRunningFg
     );
 
+    public static native boolean nativeGuardMarkHealthy(String stateDir);
+
+    public static native void nativeTrimMemory();
+
     public static native String nativeGuardPlanEvent(String stateDir, String action);
 
     public static native String nativeGuardBeginRestore(String requestJson);

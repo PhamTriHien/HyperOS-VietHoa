@@ -3,9 +3,9 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use zip::write::SimpleFileOptions;
@@ -112,7 +112,7 @@ pub fn resolve_device_profile(platform_override: u32, adapter_override: &str) ->
     (platform, adapter)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MtzSummary {
     pub theme_id: String,
     pub title: String,
@@ -361,12 +361,43 @@ struct CachedMtzSummary {
     summary: MtzSummary,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedMtzMeta {
+    size_bytes: u64,
+    modified_unix_secs: u64,
+    summary: MtzSummary,
+}
+
 static MTZ_SUMMARY_CACHE: OnceLock<Mutex<Option<CachedMtzSummary>>> = OnceLock::new();
+
+pub fn clear_summary_cache() {
+    if let Some(cache) = MTZ_SUMMARY_CACHE.get() {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+fn mtz_sidecar_path(mtz_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta.json", mtz_path.display()))
+}
+
+fn is_safe_summary_theme_id(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && t.bytes().any(|b| b.is_ascii_hexdigit())
+}
 
 pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
     let meta = fs::metadata(mtz_path).map_err(|e| format!("Không mở được gói theme: {e}"))?;
     let meta_size = meta.len();
     let meta_mtime = meta.modified().ok();
+    let modified_unix_secs = meta_mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
     let cache = MTZ_SUMMARY_CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = cache
@@ -379,6 +410,27 @@ pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
         {
             return Ok(entry.summary.clone());
         }
+    }
+
+    let sidecar_path = mtz_sidecar_path(mtz_path);
+    if modified_unix_secs > 0
+        && let Ok(raw) = fs::read_to_string(&sidecar_path)
+        && let Ok(persisted) = serde_json::from_str::<PersistedMtzMeta>(&raw)
+        && persisted.size_bytes == meta_size
+        && persisted.modified_unix_secs == modified_unix_secs
+        && persisted.summary.size_bytes == meta_size
+        && is_safe_summary_theme_id(&persisted.summary.theme_id)
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(CachedMtzSummary {
+            path: mtz_path.to_path_buf(),
+            size_bytes: meta_size,
+            modified: meta_mtime,
+            summary: persisted.summary.clone(),
+        });
+        return Ok(persisted.summary);
     }
 
     let (size_bytes, sha1, sha256) = file_hashes(mtz_path)?;
@@ -426,6 +478,16 @@ pub fn inspect_mtz(mtz_path: &Path) -> Result<MtzSummary, String> {
         has_font,
         preview_count,
     };
+
+    if modified_unix_secs > 0
+        && let Ok(json_bytes) = serde_json::to_vec(&PersistedMtzMeta {
+            size_bytes: meta_size,
+            modified_unix_secs,
+            summary: summary.clone(),
+        })
+    {
+        let _ = fs::write(&sidecar_path, json_bytes);
+    }
 
     let mut guard = cache
         .lock()
@@ -1534,5 +1596,45 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 *HyperOS_Stock_
             Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
         );
         assert!(find_expected_sha256(sums, "other.apk").is_none());
+    }
+
+    #[test]
+    fn test_mtz_sidecar_cache_and_invalidation() {
+        let base = std::env::temp_dir().join(format!("hyper_vh_sidecar_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let mtz_path = base.join("sample.mtz");
+        create_synthetic_mtz(&mtz_path);
+
+        let first = inspect_mtz(&mtz_path).expect("inspect first");
+        let sidecar = mtz_sidecar_path(&mtz_path);
+        assert!(sidecar.is_file());
+
+        clear_summary_cache();
+        let second = inspect_mtz(&mtz_path).expect("inspect from sidecar");
+        assert_eq!(second.theme_id, first.theme_id);
+        assert_eq!(second.sha256, first.sha256);
+
+        let extra_zip = build_empty_theme_values_zip().expect("empty zip");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("description.xml", opts).expect("desc");
+            zw.write_all(b"<theme><title>Sidecar Changed</title><version>1.1</version></theme>")
+                .expect("write desc");
+            zw.start_file("com.android.settings", opts).expect("mod");
+            zw.write_all(&extra_zip).expect("write mod");
+            zw.finish().expect("finish");
+        }
+        fs::write(&mtz_path, cursor.into_inner()).expect("write mtz 2");
+        clear_summary_cache();
+
+        let third = inspect_mtz(&mtz_path).expect("inspect invalidated");
+        assert_ne!(third.sha256, first.sha256);
+        assert_eq!(third.title, "Sidecar Changed");
+
+        clear_summary_cache();
+        let _ = fs::remove_dir_all(&base);
     }
 }

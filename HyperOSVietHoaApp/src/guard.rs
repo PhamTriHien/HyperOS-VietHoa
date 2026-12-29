@@ -25,8 +25,29 @@ pub const APPLY_GRACE_WINDOW_MS: u64 = 60_000;
 pub const ADB_POLL_TIMEOUT_MS: u64 = 15_000;
 pub const DIRECT_POLL_TIMEOUT_MS: u64 = 12_000;
 pub const POLL_STEP_MS: u64 = 1_500;
-pub const ALARM_WATCHDOG_INTERVAL_MS: u64 = 15 * 60_000;
+pub const ALARM_AWAKE_WATCHDOG_INTERVAL_MS: u64 = 5 * 60_000;
+pub const ALARM_MAX_BACKOFF_MS: u64 = 15 * 60_000;
 pub const ALARM_FAST_RETRY_MS: u64 = 3 * 60_000;
+
+pub fn trim_native_memory() {
+    crate::adb_crypto::clear_cached_crypto();
+    crate::mtz_importer::clear_summary_cache();
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn mallopt(option: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_DECAY_TIME: std::ffi::c_int = -100;
+        const M_PURGE: std::ffi::c_int = -101;
+        const M_PURGE_ALL: std::ffi::c_int = -104;
+        unsafe {
+            let _ = mallopt(M_DECAY_TIME, 0);
+            if mallopt(M_PURGE_ALL, 0) == 0 {
+                let _ = mallopt(M_PURGE, 0);
+            }
+        }
+    }
+}
 
 pub const THEME_RUNTIME_DIR: &str = "/data/system/theme";
 const CORE_THEME_PROBES: &[&str] = &[
@@ -161,16 +182,20 @@ pub struct AlarmPlan {
     pub should_schedule: bool,
     pub delay_ms: u64,
     pub prefer_exact: bool,
+    pub wakeup: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeSyncPlan {
     pub keep_active: bool,
     pub schedule_job: bool,
+    pub schedule_content_job: bool,
     pub schedule_alarm: bool,
     pub alarm_delay_ms: u64,
     pub alarm_prefer_exact: bool,
+    pub alarm_wakeup: bool,
     pub start_fgs: bool,
+    pub stop_fgs: bool,
 }
 
 impl LiveStatus {
@@ -743,46 +768,75 @@ pub fn plan_alarm_schedule(state_dir: &Path) -> AlarmPlan {
             should_schedule: false,
             delay_ms: 0,
             prefer_exact: false,
+            wakeup: false,
         };
     }
-    let delay_ms = if state.pending_on_unlock {
-        ALARM_FAST_RETRY_MS
-    } else if state.consecutive_failures > 0 {
-        compute_backoff_ms(state.consecutive_failures).min(ALARM_WATCHDOG_INTERVAL_MS)
-    } else {
-        ALARM_WATCHDOG_INTERVAL_MS
-    };
+    if state.pending_on_unlock {
+        return AlarmPlan {
+            should_schedule: true,
+            delay_ms: ALARM_FAST_RETRY_MS,
+            prefer_exact: true,
+            wakeup: true,
+        };
+    }
+    if state.consecutive_failures > 0 {
+        return AlarmPlan {
+            should_schedule: true,
+            delay_ms: compute_backoff_ms(state.consecutive_failures).min(ALARM_MAX_BACKOFF_MS),
+            prefer_exact: true,
+            wakeup: true,
+        };
+    }
     AlarmPlan {
         should_schedule: true,
-        delay_ms,
-        prefer_exact: true,
+        delay_ms: ALARM_AWAKE_WATCHDOG_INTERVAL_MS,
+        prefer_exact: false,
+        wakeup: false,
     }
 }
 
 pub fn plan_runtime_sync(
     state_dir: &Path,
-    from_background: bool,
-    service_running_fg: bool,
+    _from_background: bool,
+    service_running: bool,
 ) -> RuntimeSyncPlan {
     let alarm = plan_alarm_schedule(state_dir);
     if !alarm.should_schedule {
         return RuntimeSyncPlan {
             keep_active: false,
             schedule_job: false,
+            schedule_content_job: false,
             schedule_alarm: false,
             alarm_delay_ms: 0,
             alarm_prefer_exact: false,
+            alarm_wakeup: false,
             start_fgs: false,
+            stop_fgs: service_running,
         };
     }
     RuntimeSyncPlan {
         keep_active: true,
         schedule_job: true,
+        schedule_content_job: true,
         schedule_alarm: true,
         alarm_delay_ms: alarm.delay_ms,
         alarm_prefer_exact: alarm.prefer_exact,
-        start_fgs: !from_background && !service_running_fg,
+        alarm_wakeup: alarm.wakeup,
+        start_fgs: false,
+        stop_fgs: service_running,
     }
+}
+
+pub fn mark_healthy_fast(state_dir: &Path) -> bool {
+    let _guard = lock_state();
+    let mut state = read_state_unlocked(state_dir);
+    if state.consecutive_failures == 0 && !state.pending_on_unlock {
+        return false;
+    }
+    state.consecutive_failures = 0;
+    state.pending_on_unlock = false;
+    let _ = write_state_unlocked(state_dir, &state);
+    true
 }
 
 pub fn plan_trigger_event(state_dir: &Path, action: &str) -> EventPlan {
@@ -949,7 +1003,9 @@ pub fn ensure_theme_data_present_via_adb(
     };
     let mtz_str = bundled_mtz_path.to_string_lossy();
     let script = build_install_script(&prep.staging_data_dir, &mtz_str);
-    if let Ok((res, _)) = crate::adb_session::exec_session(key_dir, &script)
+    let exec_res = crate::adb_session::exec_session(key_dir, &script);
+    let _ = fs::remove_dir_all(staging_dir);
+    if let Ok((res, _)) = exec_res
         && res.exit_code == 0
         && res.stdout.contains("INSTALL_OK")
         && is_safe_theme_id(&prep.theme_id)
@@ -1042,6 +1098,12 @@ fn finalize_restore_state(
 }
 
 pub fn begin_restore(req: &BeginRestoreRequest) -> RestoreStepResult {
+    let res = begin_restore_inner(req);
+    trim_native_memory();
+    res
+}
+
+fn begin_restore_inner(req: &BeginRestoreRequest) -> RestoreStepResult {
     let state_dir = Path::new(&req.state_dir);
     let key_dir = Path::new(&req.key_dir);
     let mtz_path = Path::new(&req.bundled_mtz_path);
@@ -1195,7 +1257,7 @@ pub fn finish_direct_restore(req: &FinishDirectRestoreRequest) -> RestoreStepRes
     if req.launched {
         wait_until_overlay_active(Path::new(THEME_RUNTIME_DIR), DIRECT_POLL_TIMEOUT_MS);
     }
-    finalize_restore_state(
+    let res = finalize_restore_state(
         Path::new(&req.state_dir),
         Path::new(&req.key_dir),
         false,
@@ -1203,7 +1265,9 @@ pub fn finish_direct_restore(req: &FinishDirectRestoreRequest) -> RestoreStepRes
         &req.theme_id,
         &req.system_locale_hint,
         &req.settings_label_hint,
-    )
+    );
+    trim_native_memory();
+    res
 }
 
 pub fn prepare_immediate_restore(req: &ImmediateRestoreRequest) -> ImmediateRestoreResult {
@@ -1231,6 +1295,7 @@ pub fn prepare_immediate_restore(req: &ImmediateRestoreRequest) -> ImmediateRest
         thread::sleep(Duration::from_millis(500));
     }
     let _ = ensure_device_locale(key_dir, "vi-VN");
+    trim_native_memory();
     ImmediateRestoreResult {
         theme_id: active_theme_id,
         applied_silently,
@@ -1295,8 +1360,11 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
         &req.bundled_mtz_path,
         &extra_setup,
     );
-    let (res, _) = crate::adb_session::exec_session(key_dir, &script)?;
+    let exec_res = crate::adb_session::exec_session(key_dir, &script);
+    let _ = fs::remove_dir_all(staging_dir);
+    let (res, _) = exec_res.inspect_err(|_| trim_native_memory())?;
     if res.exit_code != 0 || !res.stdout.contains("INSTALL_OK") {
+        trim_native_memory();
         let detail = format!("{}\n{}", res.stderr, res.stdout).trim().to_owned();
         return Err(if detail.is_empty() {
             "Không ghi được vào thư mục Chủ đề.".to_owned()
@@ -1343,6 +1411,7 @@ pub fn install_bundled_theme(req: &InstallThemeRequest) -> Result<InstallThemeRe
         }
     };
 
+    trim_native_memory();
     Ok(InstallThemeResult {
         theme_id: prepared.theme_id,
         title: prepared.title,
@@ -1419,6 +1488,7 @@ pub fn reset_to_stock(req: &ResetStockRequest) -> Result<ResetStockResult, Strin
 
     let _ = fs::remove_dir_all(staging_dir);
     on_stock_reset(state_dir, locale_changed_ok);
+    trim_native_memory();
 
     Ok(ResetStockResult {
         locale_changed_ok,
@@ -1567,46 +1637,65 @@ mod tests {
         let dir = temp_dir("alarm_plan");
         let disabled = plan_alarm_schedule(&dir);
         assert!(!disabled.should_schedule);
+        assert!(!disabled.wakeup);
         let sync_off = plan_runtime_sync(&dir, false, false);
         assert!(!sync_off.keep_active);
         assert!(!sync_off.start_fgs);
+        assert!(!sync_off.stop_fgs);
+        let sync_off_running = plan_runtime_sync(&dir, true, true);
+        assert!(!sync_off_running.keep_active);
+        assert!(sync_off_running.stop_fgs);
 
         assert!(on_theme_installed(&dir, "abcd-1234"));
         let healthy = plan_alarm_schedule(&dir);
         assert!(healthy.should_schedule);
-        assert_eq!(healthy.delay_ms, ALARM_WATCHDOG_INTERVAL_MS);
-        assert!(healthy.prefer_exact);
+        assert_eq!(healthy.delay_ms, ALARM_AWAKE_WATCHDOG_INTERVAL_MS);
+        assert!(!healthy.prefer_exact);
+        assert!(!healthy.wakeup);
 
         let fg_sync = plan_runtime_sync(&dir, false, false);
         assert!(fg_sync.keep_active);
         assert!(fg_sync.schedule_job);
+        assert!(fg_sync.schedule_content_job);
         assert!(fg_sync.schedule_alarm);
-        assert!(fg_sync.start_fgs);
+        assert!(!fg_sync.alarm_wakeup);
+        assert!(!fg_sync.start_fgs);
+        assert!(!fg_sync.stop_fgs);
 
         let fg_already = plan_runtime_sync(&dir, false, true);
         assert!(!fg_already.start_fgs);
+        assert!(fg_already.stop_fgs);
 
         let bg_sync = plan_runtime_sync(&dir, true, false);
         assert!(bg_sync.keep_active);
         assert!(bg_sync.schedule_job);
+        assert!(bg_sync.schedule_content_job);
         assert!(bg_sync.schedule_alarm);
         assert!(!bg_sync.start_fgs);
 
+        assert!(!mark_healthy_fast(&dir));
         update_state(&dir, |s| {
             s.pending_on_unlock = true;
         });
-        assert_eq!(plan_alarm_schedule(&dir).delay_ms, ALARM_FAST_RETRY_MS);
+        let pending_alarm = plan_alarm_schedule(&dir);
+        assert_eq!(pending_alarm.delay_ms, ALARM_FAST_RETRY_MS);
+        assert!(pending_alarm.prefer_exact);
+        assert!(pending_alarm.wakeup);
+        assert!(mark_healthy_fast(&dir));
+        assert!(!mark_healthy_fast(&dir));
 
         update_state(&dir, |s| {
             s.pending_on_unlock = false;
             s.consecutive_failures = 1;
         });
-        assert_eq!(plan_alarm_schedule(&dir).delay_ms, 120_000);
+        let retry_alarm = plan_alarm_schedule(&dir);
+        assert_eq!(retry_alarm.delay_ms, 120_000);
+        assert!(retry_alarm.wakeup);
 
         update_state(&dir, |s| {
             s.consecutive_failures = 4;
         });
-        assert_eq!(plan_alarm_schedule(&dir).delay_ms, ALARM_WATCHDOG_INTERVAL_MS);
+        assert_eq!(plan_alarm_schedule(&dir).delay_ms, ALARM_MAX_BACKOFF_MS);
 
         let sp_restricted = SmartPowerStatus {
             known: true,
@@ -1621,6 +1710,7 @@ mod tests {
         assert!(!status.smartpower_no_restrict);
         assert!(status.smartpower_hibernated);
 
+        trim_native_memory();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -281,6 +281,15 @@ pub fn sign_adb_token(priv_key: &RsaPrivateKey, token: &[u8]) -> Result<Vec<u8>,
         .map_err(|e| format!("Lỗi ký token ADB: {e}"))
 }
 
+pub fn clear_cached_crypto() {
+    if let Some(cache) = CRYPTO_CACHE.get() {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
 pub fn build_rustls_client_config(identity: &AdbIdentity) -> Result<Arc<ClientConfig>, String> {
     // Android adbd local loopback TLS 1.3 works with standard ring ciphers; avoid aws-lc-rs CMake deps.
     #[allow(deprecated)]
@@ -290,13 +299,14 @@ pub fn build_rustls_client_config(identity: &AdbIdentity) -> Result<Arc<ClientCo
     });
     let cert = CertificateDer::from(identity.cert_der.clone());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.pkcs8_der.clone()));
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("Lỗi cấu hình TLS 1.3: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![cert], key)
         .map_err(|e| format!("Lỗi gắn chứng chỉ client TLS: {e}"))?;
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
 }
 

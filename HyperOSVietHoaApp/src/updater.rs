@@ -177,11 +177,12 @@ fn build_https_tls_config() -> Result<Arc<ClientConfig>, String> {
     let root_store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("Lỗi cấu hình TLS: {e}"))?
         .with_root_certificates(root_store)
         .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(cfg))
 }
 

@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -44,7 +45,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 
@@ -54,8 +54,8 @@ public final class MainActivity extends Activity {
     private static final int REQ_POST_NOTIFICATIONS = 2002;
     private static final int REQ_GUARD_NOTIFICATIONS = 2003;
 
-    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private static final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private static final ExecutorService executor = VietHoaGuard.sharedExecutor();
+    private static final ExecutorService updateExecutor = VietHoaGuard.sharedExecutor();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile WeakReference<MainActivity> activeActivity;
     private static volatile boolean globalBusy = false;
@@ -179,7 +179,6 @@ public final class MainActivity extends Activity {
         receiverRegistered = true;
         guardReceiverRegistered = true;
 
-        LocalAdbManager.getInstance().start(this, localAdbListener);
         VietHoaGuard.syncRuntime(this);
 
         refreshConnectionStatus();
@@ -187,6 +186,29 @@ public final class MainActivity extends Activity {
         prepareBundledAsset();
         updateExecutor.execute(() -> AppUpdater.cleanUpdateCache(MainActivity.this));
         mainHandler.postDelayed(() -> runUpdateCheck(false), 500);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        LocalAdbManager.getInstance().start(this, localAdbListener);
+    }
+
+    @Override
+    protected void onStop() {
+        LocalAdbManager.getInstance().stop(localAdbListener);
+        if (!busy && !updating) {
+            VietHoaGuard.trimMemoryAsync();
+        }
+        super.onStop();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && !busy && !updating) {
+            VietHoaGuard.trimMemoryAsync();
+        }
     }
 
     private void registerReceiverLegacy(BroadcastReceiver receiver, IntentFilter filter) {

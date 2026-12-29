@@ -14,8 +14,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
@@ -54,7 +52,6 @@ public final class LocalAdbManager {
 
     private static final LocalAdbManager INSTANCE = new LocalAdbManager();
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final CopyOnWriteArraySet<Listener> listeners = new CopyOnWriteArraySet<>();
     private final AtomicBoolean uiDiscoveryActive = new AtomicBoolean(false);
     private volatile State state = State.DISCONNECTED;
@@ -231,7 +228,7 @@ public final class LocalAdbManager {
 
     public void probeAsync(Context ctx) {
         final Context appCtx = ctx.getApplicationContext();
-        executor.execute(() -> probeBlocking(appCtx));
+        VietHoaGuard.sharedExecutor().execute(() -> probeBlocking(appCtx));
     }
 
     public State probeNow(Context ctx) {
@@ -279,7 +276,7 @@ public final class LocalAdbManager {
 
     public void requestUsbAuth(Context ctx, AuthCallback callback) {
         final Context appCtx = ctx.getApplicationContext();
-        executor.execute(() -> {
+        VietHoaGuard.sharedExecutor().execute(() -> {
             try {
                 String raw = NativeThemeEngine.nativeAdbRequestUsbAuth(
                     getKeyDir(appCtx).getAbsolutePath()
@@ -421,7 +418,7 @@ public final class LocalAdbManager {
             };
             activeServiceInfoCallback = cb;
             try {
-                mgr.registerServiceInfoCallback(serviceInfo, executor, cb);
+                mgr.registerServiceInfoCallback(serviceInfo, VietHoaGuard.sharedExecutor(), cb);
             } catch (Throwable ignored) {
             }
         } else {
@@ -469,5 +466,7 @@ public final class LocalAdbManager {
         }
         discovering = false;
         discoveryListener = null;
+        trackedServiceInfo = null;
+        nsdManager = null;
     }
 }
